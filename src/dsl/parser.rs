@@ -162,124 +162,9 @@ fn parse_expression_pair(pair: pest::iterators::Pair<Rule>) -> Result<Expression
             let content = &s[1..s.len() - 1]; // Remove quotes
 
             if is_double_quoted && content.contains("${") {
-                // Double-quoted string with possible templates
-                let mut template_parts = Vec::new();
-                let mut current_pos = 0;
-
-                while current_pos < content.len() {
-                    if let Some(start) = content[current_pos..].find("${") {
-                        let abs_start = current_pos + start;
-
-                        // Add any literal text before the template
-                        if start > 0 {
-                            let literal_text = &content[current_pos..abs_start];
-                            if !literal_text.is_empty() {
-                                template_parts
-                                    .push(StringTemplatePart::Literal(literal_text.to_string()));
-                            }
-                        }
-
-                        // Find the matching closing brace. `end_pos` is a byte
-                        // offset into `content`, so it must be advanced by
-                        // `char.len_utf8()` (not by 1) to stay on a char
-                        // boundary for multi-byte UTF-8 content such as
-                        // accented letters or CJK text inside the template.
-                        let mut brace_count = 1;
-                        let mut end_pos = abs_start + 2; // Start after "${"
-                        let mut terminated = false;
-
-                        while end_pos < content.len() {
-                            let c = content[end_pos..].chars().next().ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "Invalid UTF-8 boundary while scanning string template"
-                                )
-                            })?;
-                            end_pos += c.len_utf8();
-
-                            match c {
-                                '{' => brace_count += 1,
-                                '}' => {
-                                    brace_count -= 1;
-                                    if brace_count == 0 {
-                                        terminated = true;
-                                        break;
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        if terminated {
-                            // Found matching brace
-                            let expr_content = &content[abs_start + 2..end_pos - 1];
-
-                            // Parse the expression
-                            let inner_pairs = DslParser::parse(Rule::expression, expr_content)
-                                .map_err(|e| {
-                                    anyhow::anyhow!("Failed to parse template expression: {e}")
-                                })?;
-
-                            let inner_pair = inner_pairs
-                                .into_iter()
-                                .next()
-                                .ok_or_else(|| anyhow::anyhow!("Empty template expression"))?;
-
-                            let inner_expr = parse_expression_pair(inner_pair)?;
-                            template_parts
-                                .push(StringTemplatePart::Expression(Box::new(inner_expr)));
-
-                            current_pos = end_pos;
-                        } else {
-                            // Ran out of input before the "${" was closed —
-                            // a real parse error, not something to paper over
-                            // by treating the rest of the string as a literal.
-                            return Err(anyhow::anyhow!(
-                                "Unterminated \"${{\" in string template: {content}"
-                            ));
-                        }
-                    } else {
-                        // No more templates, add remaining text
-                        let remaining = &content[current_pos..];
-                        if !remaining.is_empty() {
-                            template_parts.push(StringTemplatePart::Literal(remaining.to_string()));
-                        }
-                        break;
-                    }
-                }
-
-                if template_parts
-                    .iter()
-                    .any(|p| matches!(p, StringTemplatePart::Expression(_)))
-                {
-                    Ok(Expression::StringTemplate(template_parts))
-                } else {
-                    // No actual templates found, return as string literal
-                    Ok(Expression::StringLiteral(content.to_string()))
-                }
+                parse_interpolated_string(content)
             } else {
-                // Single-quoted string or double-quoted without templates
-                // Process escape sequences
-                let mut processed = String::new();
-                let mut chars = content.chars().peekable();
-
-                while let Some(c) = chars.next() {
-                    if c == '\\' && chars.peek().is_some() {
-                        let next = chars.next().unwrap();
-                        match next {
-                            'n' => processed.push('\n'),
-                            'r' => processed.push('\r'),
-                            't' => processed.push('\t'),
-                            '\\' => processed.push('\\'),
-                            '\'' => processed.push('\''),
-                            '"' => processed.push('"'),
-                            _ => processed.push(next),
-                        }
-                    } else {
-                        processed.push(c);
-                    }
-                }
-
-                Ok(Expression::StringLiteral(processed))
+                Ok(Expression::StringLiteral(unescape_string(content)))
             }
         }
 
@@ -313,24 +198,7 @@ fn parse_expression_pair(pair: pest::iterators::Pair<Rule>) -> Result<Expression
                 return Err(anyhow::anyhow!("Invalid regex literal: {s}"));
             }
 
-            let pattern = &s[1..s.len() - 1]; // Remove the / delimiters
-
-            // Process escape sequences in the regex
-            let mut processed = String::new();
-            let mut chars = pattern.chars().peekable();
-
-            while let Some(c) = chars.next() {
-                if c == '\\' && chars.peek().is_some() {
-                    // Handle escape sequence
-                    let next = chars.next().unwrap();
-                    processed.push('\\');
-                    processed.push(next);
-                } else {
-                    processed.push(c);
-                }
-            }
-
-            Ok(Expression::RegexLiteral(processed))
+            Ok(Expression::RegexLiteral(s[1..s.len() - 1].to_string()))
         }
 
         Rule::list_literal => {
@@ -357,21 +225,12 @@ fn parse_expression_pair(pair: pest::iterators::Pair<Rule>) -> Result<Expression
             }
 
             let inner_expr_str = &template_str[2..template_str.len() - 1];
-
-            // Parse the inner expression
-            let inner_pairs = DslParser::parse(Rule::expression, inner_expr_str)
+            let inner_expr = parse_expression_impl(inner_expr_str)
                 .map_err(|e| anyhow::anyhow!("Failed to parse template expression: {e}"))?;
 
-            let inner_pair = inner_pairs
-                .into_iter()
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("Empty template expression"))?;
-
-            let inner_expr = parse_expression_pair(inner_pair)?;
-
-            // Create a template with just one expression part
-            let parts = vec![StringTemplatePart::Expression(Box::new(inner_expr))];
-            Ok(Expression::StringTemplate(parts))
+            Ok(Expression::StringTemplate(vec![
+                StringTemplatePart::Expression(Box::new(inner_expr)),
+            ]))
         }
 
         Rule::function_call => {
@@ -427,6 +286,110 @@ fn parse_expression_pair(pair: pest::iterators::Pair<Rule>) -> Result<Expression
 
         _ => Err(anyhow::anyhow!("Unexpected rule: {:?}", pair.as_rule())),
     }
+}
+
+/// Unescape standard escape sequences in a string literal or template segment.
+fn unescape_string(content: &str) -> String {
+    let mut processed = String::with_capacity(content.len());
+    let mut chars = content.chars();
+
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                match next {
+                    'n' => processed.push('\n'),
+                    'r' => processed.push('\r'),
+                    't' => processed.push('\t'),
+                    '\\' => processed.push('\\'),
+                    '\'' => processed.push('\''),
+                    '"' => processed.push('"'),
+                    _ => processed.push(next),
+                }
+            }
+        } else {
+            processed.push(c);
+        }
+    }
+
+    processed
+}
+
+/// Find the byte offset of the `}` closing a `${...}` template hole, respecting
+/// nested braces and quoted strings inside the embedded expression.
+fn find_template_close(content: &str, start_after_open: usize) -> Option<usize> {
+    let mut brace_count = 1usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+
+    for (offset, c) in content[start_after_open..].char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '{' => brace_count += 1,
+            '}' => {
+                brace_count -= 1;
+                if brace_count == 0 {
+                    return Some(start_after_open + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
+/// Parse a double-quoted string containing one or more `${...}` interpolations.
+fn parse_interpolated_string(content: &str) -> Result<Expression> {
+    let mut template_parts = Vec::new();
+    let mut current_pos = 0;
+
+    while current_pos < content.len() {
+        if let Some(rel_start) = content[current_pos..].find("${") {
+            let abs_start = current_pos + rel_start;
+
+            if rel_start > 0 {
+                template_parts.push(StringTemplatePart::Literal(unescape_string(
+                    &content[current_pos..abs_start],
+                )));
+            }
+
+            let expr_start = abs_start + 2;
+            let Some(close_pos) = find_template_close(content, expr_start) else {
+                return Err(anyhow::anyhow!(
+                    "Unterminated \"${{\" in string template: {content}"
+                ));
+            };
+
+            let expr_content = &content[expr_start..close_pos];
+            // Parse with top_level (enforcing EOI) so trailing garbage inside
+            // `${...}` is rejected instead of silently ignored.
+            let inner_expr = parse_expression_impl(expr_content)
+                .map_err(|e| anyhow::anyhow!("Failed to parse template expression: {e}"))?;
+            template_parts.push(StringTemplatePart::Expression(Box::new(inner_expr)));
+
+            current_pos = close_pos + 1;
+        } else {
+            let remaining = &content[current_pos..];
+            if !remaining.is_empty() {
+                template_parts.push(StringTemplatePart::Literal(unescape_string(remaining)));
+            }
+            break;
+        }
+    }
+
+    Ok(Expression::StringTemplate(template_parts))
 }
 
 /// Parse a binary expression (AND/OR)
@@ -605,5 +568,25 @@ mod tests {
             result.is_err(),
             "expected unterminated ${{ with multi-byte content to error, got {result:?}"
         );
+    }
+
+    #[test]
+    fn test_string_template_rejects_trailing_garbage() {
+        assert!(parse_expression("\"${$BASENAME trailing}\"").is_err());
+        assert!(parse_expression("${$BASENAME trailing}").is_err());
+    }
+
+    #[test]
+    fn test_string_template_handles_quoted_braces_and_escapes() -> Result<()> {
+        let expr = parse_expression("\"line1\\n${contains($NAME, '}')}\\t\\\\\"")?;
+        if let Expression::StringTemplate(parts) = expr {
+            assert_eq!(parts.len(), 3);
+            assert!(matches!(&parts[0], StringTemplatePart::Literal(s) if s == "line1\n"));
+            assert!(matches!(&parts[1], StringTemplatePart::Expression(_)));
+            assert!(matches!(&parts[2], StringTemplatePart::Literal(s) if s == "\t\\"));
+        } else {
+            panic!("Expected StringTemplate");
+        }
+        Ok(())
     }
 }

@@ -309,23 +309,14 @@ pub fn load_config(path: &Path) -> std::result::Result<ParsedConfig, crate::Erro
         }
     })?;
 
-    // Try to parse the YAML as a raw Value first to validate it's well-formed
-    let raw_value: Result<Value, _> = serde_yaml::from_str(&config_str);
-    if let Err(e) = raw_value {
-        return Err(crate::Error::ConfigParse {
-            path: path.to_path_buf(),
-            source: e,
-        });
-    }
-
     let config: Config =
         serde_yaml::from_str(&config_str).map_err(|e| crate::Error::ConfigParse {
             path: path.to_path_buf(),
             source: e,
         })?;
 
-    // Ignore patterns are compiled at lint time; compile them here too so
-    // a bad pattern fails at load with the config location
+    // Validate ignore patterns up front so a bad pattern fails at load time
+    // with the config location.
     for pattern in &config.lintp.ignore {
         glob::Pattern::new(pattern).map_err(|e| crate::Error::Glob {
             kind: "ignore pattern",
@@ -344,12 +335,12 @@ pub fn load_config(path: &Path) -> std::result::Result<ParsedConfig, crate::Erro
         }
     }
 
-    // Parse custom matchers
+    // Parse and statically validate custom matchers
     let parsed_matchers = parse_custom_matchers(&config.lintp.custom_matchers)
         .map_err(|e| crate::Error::Dsl(format!("{e:#}")))?;
 
-    // Parse every rule up front so config errors surface at startup
-    // instead of when a matching file first appears
+    // Parse and validate every rule up front so config errors surface at
+    // startup instead of when a matching file first appears
     let parsed_rules =
         parse_rules(&config, &parsed_matchers).map_err(|e| crate::Error::Dsl(format!("{e:#}")))?;
 
@@ -407,13 +398,7 @@ fn parse_rules(
         let expr = parse_expression(rule_str)
             .with_context(|| format!("Failed to parse {location}: {rule_str}"))?;
 
-        for reference in find_references_in_expression(&expr) {
-            if !matchers.contains_key(&reference) {
-                return Err(anyhow::anyhow!(
-                    "Unknown matcher '{reference}' referenced by {location}: {rule_str}"
-                ));
-            }
-        }
+        validate_expression(&expr, &location, matchers, false)?;
 
         parsed.insert(rule_str.clone(), expr);
     }
@@ -428,14 +413,7 @@ fn parse_custom_matchers(
     let mut processed = std::collections::HashSet::new();
     let mut in_progress = std::collections::HashSet::new();
 
-    for (name, expr_str) in matchers {
-        // Validate expression syntax before continuing
-        if expr_str.contains("====") {
-            return Err(anyhow::anyhow!(
-                "Invalid syntax in matcher '{name}': {expr_str}"
-            ));
-        }
-
+    for name in matchers.keys() {
         if !result.contains_key(name) && !processed.contains(name) {
             parse_matcher_recursive(
                 name,
@@ -445,6 +423,14 @@ fn parse_custom_matchers(
                 &mut in_progress,
             )?;
         }
+    }
+
+    // Validate every custom matcher once all names are registered. `$item` is
+    // permitted in custom matchers because a matcher may be invoked inside
+    // any()/all()/map()/filter().
+    for (name, expr) in &result {
+        let location = format!("matcher '{name}'");
+        validate_expression(expr, &location, &result, true)?;
     }
 
     Ok(result)
@@ -480,13 +466,18 @@ fn parse_matcher_recursive(
         // Look for references to other matchers and process them first
         let references = find_references_in_expression(&expr);
         for reference in references {
-            if matchers.contains_key(&reference) && !processed.contains(&reference) {
+            if !matchers.contains_key(&reference) {
+                return Err(anyhow::anyhow!(
+                    "Unknown matcher '{reference}' referenced by matcher '{name}': {expr_str}"
+                ));
+            }
+            if !processed.contains(&reference) {
                 parse_matcher_recursive(&reference, matchers, result, processed, in_progress)?;
             }
         }
 
         // Store the parsed expression
-        result.insert(name.to_string(), expr.clone());
+        result.insert(name.to_string(), expr);
     }
 
     // Matcher is now fully processed
@@ -496,45 +487,142 @@ fn parse_matcher_recursive(
     Ok(())
 }
 
-// Helper function to find references to other matchers in an expression
-fn find_references_in_expression(expr: &Expression) -> Vec<String> {
-    let mut references = Vec::new();
+/// Built-in variable names valid in every rule expression.
+const BUILTIN_VARS: &[&str] = &["NAME", "BASENAME", "EXT", "PATH", "PARENT"];
 
+/// Built-in function names recognized by the evaluator.
+const BUILTIN_FUNCTIONS: &[&str] = &[
+    "matches",
+    "in",
+    "without",
+    "contains",
+    "startsWith",
+    "endsWith",
+    "exists",
+    "siblings",
+    "children",
+    "find",
+    "any",
+    "all",
+    "map",
+    "filter",
+    "count",
+];
+
+/// Visit immediate child expressions of `expr`, short-circuiting on error.
+fn try_for_each_child(
+    expr: &Expression,
+    f: &mut impl FnMut(&Expression) -> Result<()>,
+) -> Result<()> {
     match expr {
-        Expression::Reference(name) => {
-            references.push(name.clone());
-        }
         Expression::BinaryOp { left, right, .. } => {
-            references.extend(find_references_in_expression(left));
-            references.extend(find_references_in_expression(right));
+            f(left)?;
+            f(right)
         }
-        Expression::UnaryOp { expr, .. } => {
-            references.extend(find_references_in_expression(expr));
+        Expression::UnaryOp { expr, .. } => f(expr),
+        Expression::Index { expr, index } => {
+            f(expr)?;
+            f(index)
         }
-        Expression::FunctionCall { args, .. } => {
+        Expression::FunctionCall { args, .. } | Expression::ListLiteral(args) => {
             for arg in args {
-                references.extend(find_references_in_expression(arg));
+                f(arg)?;
             }
-        }
-        Expression::ListLiteral(items) => {
-            for item in items {
-                references.extend(find_references_in_expression(item));
-            }
+            Ok(())
         }
         Expression::StringTemplate(parts) => {
             for part in parts {
-                if let crate::dsl::ast::StringTemplatePart::Expression(expr) = part {
-                    references.extend(find_references_in_expression(expr));
+                if let crate::dsl::ast::StringTemplatePart::Expression(inner) = part {
+                    f(inner)?;
                 }
             }
+            Ok(())
         }
-        Expression::Index { expr, index } => {
-            references.extend(find_references_in_expression(expr));
-            references.extend(find_references_in_expression(index));
+        Expression::Variable(_)
+        | Expression::StringLiteral(_)
+        | Expression::IntegerLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::RegexLiteral(_)
+        | Expression::Reference(_) => Ok(()),
+    }
+}
+
+/// Statically validate an expression at config-load time so typos in matcher
+/// names, built-in variables, function names, regexes, and glob literals fail
+/// up front with the rule/matcher location instead of mid-lint.
+fn validate_expression(
+    expr: &Expression,
+    location: &str,
+    matchers: &HashMap<String, Expression>,
+    allow_item: bool,
+) -> Result<()> {
+    match expr {
+        Expression::Reference(name) => {
+            if !matchers.contains_key(name) {
+                return Err(anyhow::anyhow!(
+                    "Unknown matcher '{name}' referenced by {location}"
+                ));
+            }
+            Ok(())
         }
-        // Other expression types don't contain references
-        _ => {}
+        Expression::Variable(name) => {
+            let valid = BUILTIN_VARS.contains(&name.as_str()) || (allow_item && name == "item");
+            if !valid {
+                return Err(anyhow::anyhow!(
+                    "Unknown variable '${name}' in {location} (known variables: $NAME, $BASENAME, $EXT, $PATH, $PARENT{})",
+                    if allow_item { ", $item" } else { "" }
+                ));
+            }
+            Ok(())
+        }
+        Expression::RegexLiteral(pattern) => {
+            regex::Regex::new(pattern)
+                .with_context(|| format!("Invalid regex pattern /{pattern}/ in {location}"))?;
+            Ok(())
+        }
+        Expression::FunctionCall { name, args } => {
+            if !BUILTIN_FUNCTIONS.contains(&name.as_str()) {
+                return Err(anyhow::anyhow!("Unknown function '{name}()' in {location}"));
+            }
+            if matches!(name.as_str(), "any" | "all" | "map" | "filter") && args.len() == 2 {
+                validate_expression(&args[0], location, matchers, allow_item)?;
+                if let Expression::StringLiteral(s) = &args[1] {
+                    let parsed = parse_expression(s).with_context(|| {
+                        format!("Failed to parse lambda expression '{s}' in {location}")
+                    })?;
+                    return validate_expression(&parsed, location, matchers, true);
+                }
+                return validate_expression(&args[1], location, matchers, true);
+            }
+            if name == "matches" && args.len() == 2 {
+                if let Expression::StringLiteral(pat) = &args[1] {
+                    glob::Pattern::new(pat)
+                        .with_context(|| format!("Invalid glob pattern '{pat}' in {location}"))?;
+                }
+            }
+            try_for_each_child(expr, &mut |child| {
+                validate_expression(child, location, matchers, allow_item)
+            })
+        }
+        _ => try_for_each_child(expr, &mut |child| {
+            validate_expression(child, location, matchers, allow_item)
+        }),
+    }
+}
+
+/// Collect all custom-matcher reference names within `expr`.
+fn find_references_in_expression(expr: &Expression) -> Vec<String> {
+    fn collect(expr: &Expression, out: &mut Vec<String>) {
+        if let Expression::Reference(name) = expr {
+            out.push(name.clone());
+        }
+        let _ = try_for_each_child(expr, &mut |child| {
+            collect(child, out);
+            Ok(())
+        });
     }
 
+    let mut references = Vec::new();
+    collect(expr, &mut references);
     references
 }

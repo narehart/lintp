@@ -120,11 +120,11 @@ lintp:
           siblings("*.{js,jsx,ts,tsx}"),
           without($item, ".spec")
         ),
-        $NAME == "${item}.spec.${EXT}"
+        $NAME == "${$item}.spec.${$EXT}"
       )
     
     component-has-test: >
-      exists("__tests__/${BASENAME}.spec.{js,jsx,ts,tsx}")
+      exists("__tests__/${$BASENAME}.spec.{js,jsx,ts,tsx}")
     
   config:
     .dir: allowed-cases

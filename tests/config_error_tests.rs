@@ -172,3 +172,44 @@ fn rejects_unknown_top_level_fields() {
     let err = load_err("lintp:\n  config:\n    .js: \"true\"\n  extra: 1\n");
     assert!(err.contains("Failed to parse config file"), "got: {err}");
 }
+
+#[test]
+fn rejects_unknown_matcher_referenced_inside_custom_matcher() {
+    let err = load_err(
+        "lintp:\n  custom-matchers:\n    outer: 'missing-inner && $EXT == \"js\"'\n  config:\n    .js: \"outer\"\n",
+    );
+    assert!(
+        err.contains("Unknown matcher 'missing-inner'"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn rejects_invalid_regex_at_config_load() {
+    let err = load_err("lintp:\n  config:\n    .rs: 'matches($BASENAME, /[unclosed/)'\n");
+    assert!(err.contains("Invalid regex pattern"), "got: {err}");
+}
+
+#[test]
+fn rejects_unknown_variable_at_config_load() {
+    let err = load_err("lintp:\n  config:\n    .rs: '$BASENME == \"foo\"'\n");
+    assert!(err.contains("Unknown variable '$BASENME'"), "got: {err}");
+}
+
+#[test]
+fn rejects_unknown_function_at_config_load() {
+    let err = load_err("lintp:\n  config:\n    .rs: 'matchess($BASENAME, /a/)'\n");
+    assert!(err.contains("Unknown function 'matchess()'"), "got: {err}");
+}
+
+#[test]
+fn rejects_invalid_glob_literal_in_matches_at_config_load() {
+    let err = load_err("lintp:\n  config:\n    .rs: 'matches($BASENAME, \"[unclosed\")'\n");
+    assert!(err.contains("Invalid glob pattern"), "got: {err}");
+}
+
+#[test]
+fn rejects_invalid_string_lambda_at_config_load() {
+    let err = load_err("lintp:\n  config:\n    .rs: 'any(siblings(\"*\"), \"$BAD_VAR == 1\")'\n");
+    assert!(err.contains("Unknown variable '$BAD_VAR'"), "got: {err}");
+}
