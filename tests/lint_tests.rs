@@ -1086,3 +1086,100 @@ lintp:
 
     Ok(())
 }
+
+/// Built-in case matchers (`kebab-case`, `pascal-case`, `snake-case`, etc.)
+/// work without `custom-matchers:`, and user-defined entries override them.
+#[test]
+fn test_builtin_case_matchers_and_override() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    std::fs::write(temp.path().join("good-file.js"), "")?;
+    std::fs::write(temp.path().join("BadFile.js"), "")?;
+    std::fs::write(temp.path().join("MyComponent.tsx"), "")?;
+    std::fs::write(temp.path().join("snake_mod.rs"), "")?;
+
+    let cfg_path = temp.path().join("lintp.yml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+lintp:
+  config:
+    .js: "kebab-case"
+    .tsx: "pascal-case"
+    .rs: "snake-case"
+  ignore:
+    - lintp.yml
+"#,
+    )?;
+    let config = lintp::config::load_config(&cfg_path)?;
+    let results = run_lint(temp.path(), &config, false)?;
+    assert_eq!(count_file_failures(&results, "BadFile.js"), 1);
+    assert_eq!(
+        count_results(&results).1,
+        1,
+        "only BadFile.js should fail: {results:?}"
+    );
+
+    // User-defined custom matcher overrides the built-in default.
+    std::fs::write(
+        &cfg_path,
+        r#"
+lintp:
+  custom-matchers:
+    kebab-case: "true"
+  config:
+    .js: "kebab-case"
+  ignore:
+    - lintp.yml
+"#,
+    )?;
+    let overridden = lintp::config::load_config(&cfg_path)?;
+    let results2 = run_lint(temp.path(), &overridden, false)?;
+    assert_eq!(count_results(&results2).1, 0);
+
+    Ok(())
+}
+
+/// `run_lint_paths` checks multiple files while preserving project-relative
+/// path scopes (`"src/components/*"`), and honors `.gitignore` when enabled.
+#[test]
+fn test_run_lint_paths_preserves_scopes_and_respects_gitignore() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    std::fs::create_dir_all(root.join("src/components"))?;
+    std::fs::create_dir_all(root.join("generated"))?;
+
+    let bad_comp = root.join("src/components/bad.tsx");
+    let good_comp = root.join("src/components/Good.tsx");
+    let ignored_gen = root.join("generated/Bad.tsx");
+    std::fs::write(&bad_comp, "")?;
+    std::fs::write(&good_comp, "")?;
+    std::fs::write(&ignored_gen, "")?;
+    std::fs::write(
+        root.join(".gitignore"),
+        "# comment\n!keep.tsx\ngenerated/\n",
+    )?;
+
+    let cfg_path = root.join("lintp.yml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+lintp:
+  config:
+    "src/components/*":
+      .tsx: "pascal-case"
+    .tsx: "true"
+  respect-gitignore: true
+  ignore:
+    - lintp.yml
+"#,
+    )?;
+    let config = lintp::config::load_config(&cfg_path)?;
+
+    let results =
+        lintp::lint::run_lint_paths(root, &[good_comp, bad_comp, ignored_gen], &config, false)?;
+    // generated/Bad.tsx is skipped by .gitignore; only bad.tsx fails under src/components/*
+    assert_eq!(results.len(), 2, "got: {results:?}");
+    assert_eq!(count_file_failures(&results, "bad.tsx"), 1);
+
+    Ok(())
+}
