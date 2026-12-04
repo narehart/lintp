@@ -6,9 +6,52 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use crate::dsl::ast::{BinaryOperator, Expression, StringTemplatePart, UnaryOperator};
 use crate::dsl::functions;
+
+/// Built-in naming-convention matchers available in every config without
+/// needing to copy-paste regexes under `custom-matchers:`. Any user-defined
+/// entry in `custom-matchers:` with the same name overrides these defaults.
+const BUILTIN_MATCHER_DEFS: &[(&str, &str)] = &[
+    ("kebab-case", "^[a-z0-9]+(?:-[a-z0-9]+)*$"),
+    ("snake-case", "^[a-z0-9]+(?:_[a-z0-9]+)*$"),
+    ("snake_case", "^[a-z0-9]+(?:_[a-z0-9]+)*$"),
+    ("camel-case", "^[a-z][a-zA-Z0-9]*$"),
+    ("camelCase", "^[a-z][a-zA-Z0-9]*$"),
+    ("pascal-case", "^[A-Z][a-zA-Z0-9]*$"),
+    ("PascalCase", "^[A-Z][a-zA-Z0-9]*$"),
+    ("screaming-snake-case", "^[A-Z0-9]+(?:_[A-Z0-9]+)*$"),
+    ("SCREAMING_SNAKE_CASE", "^[A-Z0-9]+(?:_[A-Z0-9]+)*$"),
+];
+
+/// Look up a built-in naming-convention matcher (`kebab-case`, `camelCase`,
+/// `PascalCase`, `snake_case`, `SCREAMING_SNAKE_CASE`, and hyphenated aliases).
+pub fn builtin_matcher(name: &str) -> Option<&'static Expression> {
+    static BUILTINS: OnceLock<HashMap<&'static str, Expression>> = OnceLock::new();
+    let map = BUILTINS.get_or_init(|| {
+        BUILTIN_MATCHER_DEFS
+            .iter()
+            .map(|(k, pattern)| {
+                let expr = Expression::FunctionCall {
+                    name: "matches".to_string(),
+                    args: vec![
+                        Expression::Variable("BASENAME".to_string()),
+                        Expression::RegexLiteral((*pattern).to_string()),
+                    ],
+                };
+                (*k, expr)
+            })
+            .collect()
+    });
+    map.get(name)
+}
+
+/// Names of all built-in matchers, used for typo suggestions and docs.
+pub fn builtin_matcher_names<'a>() -> impl Iterator<Item = &'a str> {
+    BUILTIN_MATCHER_DEFS.iter().map(|(name, _)| *name)
+}
 
 /// A value produced while evaluating an expression.
 ///
@@ -359,7 +402,11 @@ pub(crate) fn evaluate_impl(expr: &Expression, context: &EvalContext) -> Result<
         }
 
         Expression::Reference(name) => {
-            if let Some(expr) = context.custom_matchers.get(name) {
+            if let Some(expr) = context
+                .custom_matchers
+                .get(name)
+                .or_else(|| builtin_matcher(name))
+            {
                 evaluate_impl(expr, context)
             } else {
                 Err(anyhow::anyhow!("Unknown reference: {name}"))

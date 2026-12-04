@@ -30,14 +30,43 @@ pub fn parse_expression(input: &str) -> std::result::Result<Expression, crate::E
     parse_expression_impl(input).map_err(|e| crate::Error::Dsl(format!("{e:#}")))
 }
 
+/// Return a targeted hint when a Pest parse error lands on a common JS/TS
+/// muscle-memory mistake (`/pattern/i`, single `=`, `&`, or `|`).
+fn parse_error_hint(input: &str, location: &pest::error::InputLocation) -> &'static str {
+    let pos = match *location {
+        pest::error::InputLocation::Pos(p) | pest::error::InputLocation::Span((p, _)) => p,
+    };
+    let rest = input.get(pos..).unwrap_or("");
+
+    if pos > 0
+        && input.as_bytes().get(pos - 1) == Some(&b'/')
+        && rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+    {
+        return "\nHint: regex flags after '/' (like /pattern/i) are not supported; use inline flags like /(?i)pattern/";
+    }
+    if rest.starts_with('=') && !rest.starts_with("==") {
+        return "\nHint: use '==' for equality comparison, not '='";
+    }
+    if rest.starts_with('&') && !rest.starts_with("&&") {
+        return "\nHint: use '&&' for logical AND, not '&'";
+    }
+    if rest.starts_with('|') && !rest.starts_with("||") {
+        return "\nHint: use '||' for logical OR, not '|'";
+    }
+
+    ""
+}
+
 /// Implementation behind [`parse_expression`]; kept separate (and
 /// anyhow-based) because it's also called from `dsl::functions` while
 /// evaluating a rule, where the surrounding `anyhow::Context` chaining is
 /// more convenient than converting back and forth through [`crate::Error`].
 pub(crate) fn parse_expression_impl(input: &str) -> Result<Expression> {
     // Parse the input using Pest - use top_level to enforce EOI
-    let pairs = DslParser::parse(Rule::top_level, input)
-        .map_err(|e| anyhow::anyhow!("Failed to parse expression: {e}"))?;
+    let pairs = DslParser::parse(Rule::top_level, input).map_err(|e| {
+        let hint = parse_error_hint(input, &e.location);
+        anyhow::anyhow!("Failed to parse expression: {e}{hint}")
+    })?;
 
     // Get the first (and only) pair from the result
     let pair = pairs

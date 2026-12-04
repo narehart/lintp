@@ -1,10 +1,11 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_norway::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::dsl::ast::Expression;
+use crate::dsl::evaluator::{builtin_matcher, builtin_matcher_names};
 use crate::dsl::parser::parse_expression;
 
 /// Top-level shape of a `lintp.yml` config file: a single `lintp:` key.
@@ -32,6 +33,10 @@ pub struct LintPConfig {
     /// Glob patterns for paths excluded from linting entirely.
     #[serde(default)]
     pub ignore: Vec<String>,
+
+    /// When true, also exclude paths matched by `.gitignore` in the project root.
+    #[serde(rename = "respect-gitignore", default)]
+    pub respect_gitignore: bool,
 }
 
 /// A rule expression plus an optional human-readable message shown instead
@@ -78,11 +83,17 @@ fn expand_braces<E: serde::de::Error>(key: &str) -> Result<Vec<String>, E> {
     }
     let (prefix, suffix) = (&key[..open], &key[close + 1..]);
     let mut out = Vec::new();
+    let mut seen = HashSet::new();
     for alt in inner.split(',') {
         let alt = alt.trim();
         if alt.is_empty() {
             return Err(E::custom(format!(
                 "Invalid key '{key}': empty alternative in braces"
+            )));
+        }
+        if !seen.insert(alt) {
+            return Err(E::custom(format!(
+                "Invalid key '{key}': duplicate alternative '{alt}' in braces"
             )));
         }
         // suffix may contain further brace groups: expand recursively
@@ -179,10 +190,18 @@ where
                 }
 
                 // The key is a path scope. Braces expand first ("src/{a,b}/*"
-                // becomes two scopes), then each glob must compile; an empty
-                // scope is a mistake, not a no-op
+                // becomes two scopes), then each glob must be relative and
+                // compile; an empty scope is a mistake, not a no-op.
                 let scope_keys = expand_braces::<D::Error>(&key)?;
                 for scope_key in &scope_keys {
+                    if let Some(stripped) = scope_key
+                        .strip_prefix("./")
+                        .or_else(|| scope_key.strip_prefix('/'))
+                    {
+                        return Err(D::Error::custom(format!(
+                            "Invalid path scope '{scope_key}': path scopes match relative paths without a leading './' or '/' (use '{stripped}')"
+                        )));
+                    }
                     if let Err(e) = glob::Pattern::new(scope_key) {
                         return Err(D::Error::custom(format!(
                             "Invalid glob pattern for path scope '{scope_key}': {e}"
@@ -466,12 +485,21 @@ fn parse_matcher_recursive(
         // Look for references to other matchers and process them first
         let references = find_references_in_expression(&expr);
         for reference in references {
-            if !matchers.contains_key(&reference) {
+            if !matchers.contains_key(&reference) && builtin_matcher(&reference).is_none() {
+                let suggestion = format_suggestion(
+                    &reference,
+                    "",
+                    "",
+                    matchers
+                        .keys()
+                        .map(String::as_str)
+                        .chain(builtin_matcher_names()),
+                );
                 return Err(anyhow::anyhow!(
-                    "Unknown matcher '{reference}' referenced by matcher '{name}': {expr_str}"
+                    "Unknown matcher '{reference}' referenced by matcher '{name}': {expr_str}{suggestion}"
                 ));
             }
-            if !processed.contains(&reference) {
+            if matchers.contains_key(&reference) && !processed.contains(&reference) {
                 parse_matcher_recursive(&reference, matchers, result, processed, in_progress)?;
             }
         }
@@ -490,24 +518,69 @@ fn parse_matcher_recursive(
 /// Built-in variable names valid in every rule expression.
 const BUILTIN_VARS: &[&str] = &["NAME", "BASENAME", "EXT", "PATH", "PARENT"];
 
-/// Built-in function names recognized by the evaluator.
-const BUILTIN_FUNCTIONS: &[&str] = &[
-    "matches",
-    "in",
-    "without",
-    "contains",
-    "startsWith",
-    "endsWith",
-    "exists",
-    "siblings",
-    "children",
-    "find",
-    "any",
-    "all",
-    "map",
-    "filter",
-    "count",
+/// Built-in functions and their inclusive `(min, max)` argument counts.
+const BUILTIN_FUNCTION_ARITIES: &[(&str, usize, usize)] = &[
+    ("matches", 2, 2),
+    ("in", 2, 2),
+    ("without", 2, 2),
+    ("contains", 2, 2),
+    ("startsWith", 2, 2),
+    ("endsWith", 2, 2),
+    ("exists", 1, 3),
+    ("siblings", 1, 1),
+    ("children", 1, 1),
+    ("find", 2, 2),
+    ("any", 2, 2),
+    ("all", 2, 2),
+    ("map", 2, 2),
+    ("filter", 2, 2),
+    ("count", 1, 1),
 ];
+
+/// Compute Levenshtein edit distance between two strings for typo suggestions.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b_chars: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0; b_chars.len() + 1];
+
+    for (i, ca) in a.chars().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b_chars.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+
+    prev[b_chars.len()]
+}
+
+/// Find the closest candidate within a small edit distance (case-insensitively),
+/// returning `" — did you mean '<prefix><cand><suffix>'?"` when one exists.
+fn format_suggestion<'a>(
+    needle: &str,
+    prefix: &str,
+    suffix: &str,
+    candidates: impl Iterator<Item = &'a str>,
+) -> String {
+    let needle_lower = needle.to_ascii_lowercase();
+    let max_dist = if needle_lower.len() <= 4 { 1 } else { 2 };
+
+    let best = candidates
+        .map(|cand| {
+            (
+                edit_distance(&needle_lower, &cand.to_ascii_lowercase()),
+                cand,
+            )
+        })
+        .filter(|(dist, _)| *dist <= max_dist)
+        .min_by_key(|(dist, cand)| (*dist, *cand));
+
+    match best {
+        Some((_, cand)) => format!(" — did you mean '{prefix}{cand}{suffix}'?"),
+        None => String::new(),
+    }
+}
 
 /// Visit immediate child expressions of `expr`, short-circuiting on error.
 fn try_for_each_child(
@@ -548,8 +621,8 @@ fn try_for_each_child(
 }
 
 /// Statically validate an expression at config-load time so typos in matcher
-/// names, built-in variables, function names, regexes, and glob literals fail
-/// up front with the rule/matcher location instead of mid-lint.
+/// names, built-in variables, function names/arities, regexes, and glob
+/// literals fail up front with the rule/matcher location instead of mid-lint.
 fn validate_expression(
     expr: &Expression,
     location: &str,
@@ -558,9 +631,18 @@ fn validate_expression(
 ) -> Result<()> {
     match expr {
         Expression::Reference(name) => {
-            if !matchers.contains_key(name) {
+            if !matchers.contains_key(name) && builtin_matcher(name).is_none() {
+                let suggestion = format_suggestion(
+                    name,
+                    "",
+                    "",
+                    matchers
+                        .keys()
+                        .map(String::as_str)
+                        .chain(builtin_matcher_names()),
+                );
                 return Err(anyhow::anyhow!(
-                    "Unknown matcher '{name}' referenced by {location}"
+                    "Unknown matcher '{name}' referenced by {location}{suggestion}"
                 ));
             }
             Ok(())
@@ -568,9 +650,25 @@ fn validate_expression(
         Expression::Variable(name) => {
             let valid = BUILTIN_VARS.contains(&name.as_str()) || (allow_item && name == "item");
             if !valid {
+                let suggestion = format_suggestion(
+                    name,
+                    "$",
+                    "",
+                    BUILTIN_VARS
+                        .iter()
+                        .copied()
+                        .chain(allow_item.then_some("item")),
+                );
+                let tail = if suggestion.is_empty() {
+                    format!(
+                        " (known variables: $NAME, $BASENAME, $EXT, $PATH, $PARENT{})",
+                        if allow_item { ", $item" } else { "" }
+                    )
+                } else {
+                    suggestion
+                };
                 return Err(anyhow::anyhow!(
-                    "Unknown variable '${name}' in {location} (known variables: $NAME, $BASENAME, $EXT, $PATH, $PARENT{})",
-                    if allow_item { ", $item" } else { "" }
+                    "Unknown variable '${name}' in {location}{tail}"
                 ));
             }
             Ok(())
@@ -581,10 +679,40 @@ fn validate_expression(
             Ok(())
         }
         Expression::FunctionCall { name, args } => {
-            if !BUILTIN_FUNCTIONS.contains(&name.as_str()) {
-                return Err(anyhow::anyhow!("Unknown function '{name}()' in {location}"));
+            let Some(&(_, min_args, max_args)) = BUILTIN_FUNCTION_ARITIES
+                .iter()
+                .find(|(fn_name, _, _)| *fn_name == name.as_str())
+            else {
+                let suggestion = format_suggestion(
+                    name,
+                    "",
+                    "()",
+                    BUILTIN_FUNCTION_ARITIES.iter().map(|(n, _, _)| *n),
+                );
+                return Err(anyhow::anyhow!(
+                    "Unknown function '{name}()' in {location}{suggestion}"
+                ));
+            };
+            if args.len() < min_args || args.len() > max_args {
+                let expected = if min_args == max_args {
+                    format!(
+                        "{min_args} argument{}",
+                        if min_args == 1 { "" } else { "s" }
+                    )
+                } else {
+                    format!("{min_args}-{max_args} arguments")
+                };
+                return Err(anyhow::anyhow!(
+                    "{name}() in {location} requires {expected}, got {}",
+                    args.len()
+                ));
             }
-            if matches!(name.as_str(), "any" | "all" | "map" | "filter") && args.len() == 2 {
+            if name == "contains" && matches!(args.first(), Some(Expression::ListLiteral(_))) {
+                return Err(anyhow::anyhow!(
+                    "contains() in {location} checks substrings; for list membership use in(item, list)"
+                ));
+            }
+            if matches!(name.as_str(), "any" | "all" | "map" | "filter") {
                 validate_expression(&args[0], location, matchers, allow_item)?;
                 if let Expression::StringLiteral(s) = &args[1] {
                     let parsed = parse_expression(s).with_context(|| {
@@ -594,7 +722,7 @@ fn validate_expression(
                 }
                 return validate_expression(&args[1], location, matchers, true);
             }
-            if name == "matches" && args.len() == 2 {
+            if name == "matches" {
                 if let Expression::StringLiteral(pat) = &args[1] {
                     glob::Pattern::new(pat)
                         .with_context(|| format!("Invalid glob pattern '{pat}' in {location}"))?;
@@ -608,6 +736,48 @@ fn validate_expression(
             validate_expression(child, location, matchers, allow_item)
         }),
     }
+}
+
+/// Inspect a loaded [`ParsedConfig`] for non-fatal hygiene warnings (such as
+/// an empty `config:` block or unused `custom-matchers`), surfaced by
+/// `lintp --check-config`.
+#[must_use]
+pub fn lint_config(config: &ParsedConfig) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let rule_cfg = &config.raw.lintp.config;
+
+    if rule_cfg.global_rules.is_empty() && rule_cfg.path_rules.is_empty() {
+        warnings.push("config block has no rules; nothing will be checked".to_string());
+    }
+
+    let mut used = HashSet::new();
+    let mut stack: Vec<String> = config
+        .parsed_rules
+        .values()
+        .flat_map(find_references_in_expression)
+        .collect();
+
+    while let Some(name) = stack.pop() {
+        if used.insert(name.clone()) {
+            if let Some(expr) = config.parsed_matchers.get(&name) {
+                stack.extend(find_references_in_expression(expr));
+            }
+        }
+    }
+
+    let mut unused: Vec<&String> = config
+        .raw
+        .lintp
+        .custom_matchers
+        .keys()
+        .filter(|name| !used.contains(*name))
+        .collect();
+    unused.sort();
+    for name in unused {
+        warnings.push(format!("custom matcher '{name}' is defined but never used"));
+    }
+
+    warnings
 }
 
 /// Collect all custom-matcher reference names within `expr`.
