@@ -107,7 +107,48 @@ pub fn write_report<W: Write>(
     };
 
     match format {
-        Format::Human => write_human(out, &listed, &counts)?,
+        Format::Human => {
+            for result in &listed {
+                match result {
+                    LintResult::Success(path) => {
+                        writeln!(out, "{} {}", "✓".green(), path.display())?;
+                    }
+                    LintResult::Failure {
+                        path,
+                        rule,
+                        message,
+                    } => {
+                        let formatted_msg = match message.rsplit_once(" (failed: ") {
+                            Some((head, tail)) => {
+                                format!("{head}{}", format!(" (failed: {tail}").dimmed())
+                            }
+                            None => message.clone(),
+                        };
+                        writeln!(
+                            out,
+                            "{} {} - {} - {formatted_msg}",
+                            "✗".red(),
+                            path.display().to_string().cyan(),
+                            rule.dimmed(),
+                        )?;
+                    }
+                }
+            }
+            let summary = if counts.failed == 0 {
+                format!(
+                    "All files and directories match the configured rules ({} checked).",
+                    counts.checked
+                )
+                .green()
+            } else {
+                format!(
+                    "Some files or directories do not match the configured rules ({} of {} failed).",
+                    counts.failed, counts.checked
+                )
+                .red()
+            };
+            writeln!(out, "{summary}")?;
+        }
         Format::Json => {
             let report = JsonReport {
                 summary: counts,
@@ -117,7 +158,22 @@ pub fn write_report<W: Write>(
             serde_json::to_writer_pretty(&mut *out, &report)?;
             writeln!(out)?;
         }
-        Format::Github => write_github(out, results)?,
+        Format::Github => {
+            for result in results {
+                if let LintResult::Failure {
+                    path,
+                    rule,
+                    message,
+                } = result
+                {
+                    let raw = forward_slashes(&path.display().to_string());
+                    let file = raw.strip_prefix("./").unwrap_or(&raw);
+                    let title = escape_github_value(&format!("lintp ({rule})"));
+                    let body = escape_github_value(message);
+                    writeln!(out, "::error file={file},title={title}::{body}")?;
+                }
+            }
+        }
     }
 
     Ok(failed == 0)
@@ -127,67 +183,6 @@ fn escape_github_value(s: &str) -> String {
     s.replace('%', "%25")
         .replace('\r', "%0D")
         .replace('\n', "%0A")
-}
-
-fn write_github<W: Write>(out: &mut W, results: &[LintResult]) -> Result<()> {
-    for result in results {
-        if let LintResult::Failure {
-            path,
-            rule,
-            message,
-        } = result
-        {
-            let raw = forward_slashes(&path.display().to_string());
-            let file = raw.strip_prefix("./").unwrap_or(&raw);
-            let title = escape_github_value(&format!("lintp ({rule})"));
-            let body = escape_github_value(message);
-            writeln!(out, "::error file={file},title={title}::{body}")?;
-        }
-    }
-    Ok(())
-}
-
-fn write_human<W: Write>(out: &mut W, listed: &[&LintResult], counts: &Summary) -> Result<()> {
-    for result in listed {
-        match result {
-            LintResult::Success(path) => writeln!(out, "{} {}", "✓".green(), path.display())?,
-            LintResult::Failure {
-                path,
-                rule,
-                message,
-            } => {
-                let formatted_msg = match message.rsplit_once(" (failed: ") {
-                    Some((head, tail)) => {
-                        format!("{head}{}", format!(" (failed: {tail}").dimmed())
-                    }
-                    None => message.clone(),
-                };
-                writeln!(
-                    out,
-                    "{} {} - {} - {formatted_msg}",
-                    "✗".red(),
-                    path.display().to_string().cyan(),
-                    rule.dimmed(),
-                )?;
-            }
-        }
-    }
-
-    let summary = if counts.failed == 0 {
-        format!(
-            "All files and directories match the configured rules ({} checked).",
-            counts.checked
-        )
-        .green()
-    } else {
-        format!(
-            "Some files or directories do not match the configured rules ({} of {} failed).",
-            counts.failed, counts.checked
-        )
-        .red()
-    };
-    writeln!(out, "{summary}")?;
-    Ok(())
 }
 
 #[derive(Serialize)]
@@ -200,25 +195,6 @@ struct JsonExplanation<'a> {
     rule: Option<&'a str>,
     variables: Vec<(&'static str, &'a str)>,
     result: Option<JsonResult<'a>>,
-}
-
-impl<'a> From<&'a PathExplanation> for JsonExplanation<'a> {
-    fn from(exp: &'a PathExplanation) -> Self {
-        Self {
-            path: forward_slashes(&exp.path.display().to_string()),
-            is_dir: exp.is_dir,
-            ignored_by: exp.ignored_by.as_deref(),
-            matched_scope: exp.matched_scope.as_deref(),
-            rule_key: exp.rule_key.as_deref(),
-            rule: exp.rule_expr.as_deref(),
-            variables: exp
-                .variables
-                .iter()
-                .map(|(k, v)| (*k, v.as_str()))
-                .collect(),
-            result: exp.result.as_ref().map(JsonResult::from),
-        }
-    }
 }
 
 /// Render a [`PathExplanation`] for `lintp --explain <PATH>` and return whether
@@ -235,7 +211,21 @@ pub fn write_explanation<W: Write>(
     let passed = !matches!(explanation.result, Some(LintResult::Failure { .. }));
 
     if format == Format::Json {
-        serde_json::to_writer_pretty(&mut *out, &JsonExplanation::from(explanation))?;
+        let doc = JsonExplanation {
+            path: forward_slashes(&explanation.path.display().to_string()),
+            is_dir: explanation.is_dir,
+            ignored_by: explanation.ignored_by.as_deref(),
+            matched_scope: explanation.matched_scope.as_deref(),
+            rule_key: explanation.rule_key.as_deref(),
+            rule: explanation.rule_expr.as_deref(),
+            variables: explanation
+                .variables
+                .iter()
+                .map(|(k, v)| (*k, v.as_str()))
+                .collect(),
+            result: explanation.result.as_ref().map(JsonResult::from),
+        };
+        serde_json::to_writer_pretty(&mut *out, &doc)?;
         writeln!(out)?;
         return Ok(passed);
     }
