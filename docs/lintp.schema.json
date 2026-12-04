@@ -1,0 +1,89 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://narehart.github.io/lintp/lintp.schema.json",
+  "title": "lintp configuration",
+  "description": "Configuration schema for lintp.yml / lintp.yaml — file system linter with a custom DSL.",
+  "type": "object",
+  "required": ["lintp"],
+  "additionalProperties": false,
+  "properties": {
+    "lintp": {
+      "type": "object",
+      "description": "Top-level lintp configuration block.",
+      "required": ["config"],
+      "additionalProperties": false,
+      "properties": {
+        "custom-matchers": {
+          "type": "object",
+          "description": "Named reusable DSL expressions that rules can reference by name. Overrides built-in matchers (kebab-case, snake-case, camel-case, pascal-case, screaming-snake-case) when given the same name.",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1,
+            "description": "A lintp DSL expression (e.g. 'matches($BASENAME, /^[a-z0-9-]+$/)')."
+          }
+        },
+        "config": {
+          "type": "object",
+          "description": "Map of suffix rule keys (e.g. '.ts', '.test.tsx', '.{png,jpg}', '.dir', '.*') or relative path-scope globs (e.g. 'src/components/*') to rules.",
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "$ref": "#/definitions/ruleValue"
+              },
+              {
+                "type": "object",
+                "description": "Path-scoped rule map applied only to files matching the parent glob pattern.",
+                "minProperties": 1,
+                "additionalProperties": {
+                  "$ref": "#/definitions/ruleValue"
+                }
+              }
+            ]
+          }
+        },
+        "ignore": {
+          "type": "array",
+          "description": "Glob patterns or bare directory/file names excluded from linting.",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": []
+        },
+        "respect-gitignore": {
+          "type": "boolean",
+          "description": "When true, also exclude paths matched by the project root's .gitignore file.",
+          "default": false
+        }
+      }
+    }
+  },
+  "definitions": {
+    "ruleValue": {
+      "description": "Either an inline DSL expression string or an object with 'rule' and an optional human-readable 'message'.",
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "description": "DSL expression that matching files or directories must satisfy."
+        },
+        {
+          "type": "object",
+          "required": ["rule"],
+          "additionalProperties": false,
+          "properties": {
+            "rule": {
+              "type": "string",
+              "minLength": 1,
+              "description": "DSL expression that matching files or directories must satisfy."
+            },
+            "message": {
+              "type": "string",
+              "description": "Custom failure message shown instead of the raw expression when the rule fails."
+            }
+          }
+        }
+      ]
+    }
+  }
+}

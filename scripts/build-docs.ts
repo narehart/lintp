@@ -68,6 +68,7 @@ const MD_PAGES: MdPage[] = [
 
 const HOMEPAGE = "docs/index.html";
 const STATIC_DIRS = ["docs/assets"];
+const STATIC_FILES = ["docs/lintp.schema.json"];
 const REPO_URL = "https://github.com/narehart/lintp";
 const SITE_URL = "https://narehart.github.io/lintp";
 
@@ -419,6 +420,12 @@ export function buildDocs(outDir: string): string[] {
       recursive: true,
     });
     written.push(`${path.basename(dir)}/`);
+  }
+
+  for (const file of STATIC_FILES) {
+    const destName = path.basename(file);
+    fs.copyFileSync(path.join(ROOT, file), path.join(outDir, destName));
+    written.push(destName);
   }
 
   return written;
