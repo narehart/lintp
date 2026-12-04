@@ -62,14 +62,13 @@ cargo build --release
 
 ## Quick Start <!-- note: first config, first run -->
 
-Create `lintp.yml` in your project root. Define reusable patterns under `custom-matchers`, then assign a rule to each file type under `config`.
+Run `lintp --init` to generate a starter `lintp.yml` tailored to your repo, or write one by hand (both `lintp.yml` and `lintp.yaml` are auto-discovered). Common case styles — `kebab-case`, `snake-case`, `camel-case`, `pascal-case`, and `screaming-snake-case` (plus `snake_case`, `camelCase`, `PascalCase`, `SCREAMING_SNAKE_CASE`) — are built in and can be overridden under `custom-matchers`:
 
 ```yaml title="lintp.yml"
+# yaml-language-server: $schema=https://narehart.github.io/lintp/lintp.schema.json
 lintp:
-  # define reusable patterns
+  # optional: define reusable patterns (or override built-in case matchers)
   custom-matchers:
-    kebab-case: "matches($BASENAME, /^[a-z0-9]+(?:-[a-z0-9]+)*$/)"
-    PascalCase: "matches($BASENAME, /^[A-Z][a-zA-Z0-9]*$/)"
     js-file: '$EXT == "js"'
     ts-file: '$EXT == "ts"'
 
@@ -79,6 +78,7 @@ lintp:
     .ts: "PascalCase && ts-file"
     .dir: "kebab-case || PascalCase"
 
+  respect-gitignore: true
   ignore:
     - node_modules
     - .git
@@ -215,13 +215,18 @@ The built-in functions (full documentation with examples in the [DSL Reference](
 ## CLI Reference <!-- note: flags, exit codes, output -->
 
 ```text title="shell — usage"
-lintp                          # lint cwd with ./lintp.yml
-lintp /path/to/project         # lint a specific directory (auto-discovers its lintp.yml)
-lintp src/Button.tsx           # lint a single file
+lintp                          # lint cwd with ./lintp.yml (or lintp.yaml)
+lintp /path/to/project         # lint a specific directory (auto-discovers its config)
+lintp src/a.ts src/b.ts        # lint specific files (great for lint-staged / pre-commit)
+lintp --init                   # generate a starter lintp.yml for the current repo
 lintp --config custom.yml      # custom config file
 lintp --verbose                # also list every file that passed
+lintp --quiet                  # exit code only, no stdout
 lintp --format json            # machine-readable output
-lintp --check-config           # validate lintp.yml without walking the filesystem
+lintp --format github          # GitHub Actions PR diff annotations (::error ...)
+lintp --color always           # control ANSI colors (auto | always | never)
+lintp --respect-gitignore      # also exclude paths matched by .gitignore
+lintp --check-config           # validate config and report warnings without walking
 lintp --explain src/Button.tsx # inspect scope, rule, variables, and outcome for one path
 ```
 
