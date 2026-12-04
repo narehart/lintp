@@ -11,7 +11,7 @@ use lintp::dsl::parser::parse_expression;
 use lintp::lint::{run_lint, LintResult};
 
 fn load(yaml: &str) -> Result<ParsedConfig> {
-    let config: Config = serde_yaml::from_str(yaml)?;
+    let config: Config = serde_norway::from_str(yaml)?;
     let mut parsed_matchers = HashMap::new();
     for (name, expr) in &config.lintp.custom_matchers {
         parsed_matchers.insert(name.clone(), parse_expression(expr)?);

@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use serde_yaml::Value;
+use serde_norway::Value;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -135,7 +135,7 @@ where
 {
     use serde::de::Error;
 
-    // Deserialize into a serde_yaml::Value
+    // Deserialize into a serde_norway::Value
     let raw_value = Value::deserialize(deserializer)?;
 
     // Only accept map values at the top level
@@ -242,7 +242,7 @@ where
 
 fn rule_entry_from_mapping<'de, D>(
     key: &str,
-    mapping: serde_yaml::Mapping,
+    mapping: serde_norway::Mapping,
 ) -> Result<RuleEntry, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -310,7 +310,7 @@ pub fn load_config(path: &Path) -> std::result::Result<ParsedConfig, crate::Erro
     })?;
 
     let config: Config =
-        serde_yaml::from_str(&config_str).map_err(|e| crate::Error::ConfigParse {
+        serde_norway::from_str(&config_str).map_err(|e| crate::Error::ConfigParse {
             path: path.to_path_buf(),
             source: e,
         })?;

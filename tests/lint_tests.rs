@@ -72,7 +72,7 @@ fn create_test_config() -> Result<ParsedConfig> {
     let config_content = create_standard_test_config();
 
     // Parse the config string
-    let config: Config = serde_yaml::from_str(config_content)?;
+    let config: Config = serde_norway::from_str(config_content)?;
 
     // Create custom matchers map
     let mut custom_matchers = HashMap::new();
@@ -375,7 +375,7 @@ lintp:
     .dir: "true"
   ignore: []
 "#;
-    let config: Config = serde_yaml::from_str(config_content)?;
+    let config: Config = serde_norway::from_str(config_content)?;
     let parsed_config = ParsedConfig {
         raw: config,
         parsed_matchers: HashMap::new(),
@@ -459,7 +459,7 @@ lintp:
     .*: "true"
   ignore: []
 "#;
-    let config: Config = serde_yaml::from_str(config_content)?;
+    let config: Config = serde_norway::from_str(config_content)?;
     let parsed_config = ParsedConfig {
         raw: config,
         parsed_matchers: HashMap::new(),
@@ -589,7 +589,7 @@ lintp:
     .test.tsx: "true"
   ignore: []
 "#;
-    let config: Config = serde_yaml::from_str(config_content)?;
+    let config: Config = serde_norway::from_str(config_content)?;
     let parsed_config = ParsedConfig {
         raw: config,
         parsed_matchers: HashMap::new(),
@@ -632,7 +632,7 @@ lintp:
     .md: 'all(siblings("*.js"), matches($item, /^[a-z]+\.js$/))'
   ignore: []
 "#;
-    let config: Config = serde_yaml::from_str(config_content)?;
+    let config: Config = serde_norway::from_str(config_content)?;
     let mut parsed_matchers = HashMap::new();
     for (name, expr) in &config.lintp.custom_matchers {
         parsed_matchers.insert(name.clone(), parse_expression(expr)?);
@@ -672,7 +672,7 @@ lintp:
     .js: "kebab-case && js-file"
   ignore: []
 "#;
-    let config: Config = serde_yaml::from_str(config_content)?;
+    let config: Config = serde_norway::from_str(config_content)?;
     let mut parsed_matchers = HashMap::new();
     for (name, expr) in &config.lintp.custom_matchers {
         parsed_matchers.insert(name.clone(), parse_expression(expr)?);
@@ -720,7 +720,7 @@ lintp:
       message: "Component files must be PascalCase (see CONTRIBUTING.md)"
   ignore: []
 "#;
-    let config: Config = serde_yaml::from_str(config_content)?;
+    let config: Config = serde_norway::from_str(config_content)?;
     let mut parsed_matchers = HashMap::new();
     for (name, expr) in &config.lintp.custom_matchers {
         parsed_matchers.insert(name.clone(), parse_expression(expr)?);
@@ -774,7 +774,7 @@ lintp:
     std::fs::rename(root.join("root_file.rs"), probe.join("root_file.rs"))?;
     std::fs::rename(root.join("tests"), probe.join("tests"))?;
 
-    let config: Config = serde_yaml::from_str(config_content)?;
+    let config: Config = serde_norway::from_str(config_content)?;
     let mut parsed_matchers = HashMap::new();
     for (name, expr) in &config.lintp.custom_matchers {
         parsed_matchers.insert(name.clone(), parse_expression(expr)?);
@@ -813,7 +813,7 @@ lintp:
     .*: '$EXT == ""'
   ignore: []
 "#;
-    let config: Config = serde_yaml::from_str(config_content)?;
+    let config: Config = serde_norway::from_str(config_content)?;
     let parsed_config = ParsedConfig {
         raw: config,
         parsed_matchers: HashMap::new(),
@@ -870,7 +870,7 @@ lintp:
             // And a file only src/* matches, judged by src/*
             std::fs::write(root.join("src/legacy.tsx"), "")?;
 
-            let config: Config = serde_yaml::from_str(config_content)?;
+            let config: Config = serde_norway::from_str(config_content)?;
             let parsed_config = ParsedConfig {
                 raw: config,
                 parsed_matchers: HashMap::new(),
