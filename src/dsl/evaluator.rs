@@ -1,8 +1,11 @@
 use anyhow::{Context as ErrorContext, Result};
+use glob::Pattern;
 use regex::Regex;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use crate::dsl::ast::{BinaryOperator, Expression, StringTemplatePart, UnaryOperator};
 use crate::dsl::functions;
@@ -69,6 +72,15 @@ pub type FsCache = RefCell<HashMap<String, Vec<PathBuf>>>;
 /// against that rule.
 pub type RegexCache = RefCell<HashMap<String, Regex>>;
 
+/// Cache of sorted directory entry names keyed by directory path, shared across
+/// a lint run so single-level `siblings()`, `children()`, and `exists()` calls
+/// read each directory once and match in memory.
+pub(crate) type DirCache = RefCell<HashMap<PathBuf, Rc<[String]>>>;
+
+/// Cache of compiled `glob::Pattern` values shared across a lint run so
+/// `matches(s, "glob*")` and single-level glob filters compile each pattern once.
+pub(crate) type GlobCache = RefCell<HashMap<String, Pattern>>;
+
 /// Everything an expression can see while it is being evaluated against one
 /// file or directory.
 pub struct EvaluationContext<'a> {
@@ -92,6 +104,91 @@ pub struct EvaluationContext<'a> {
     pub regex_cache: Option<&'a RegexCache>,
 }
 
+/// Borrowed variable lookup backing [`EvalContext`].
+///
+/// The lint hot loop uses [`EvalVars::File`] to avoid allocating a `HashMap`
+/// (and five owned `String` keys/values) for every file and every lambda
+/// iteration, while external callers of [`evaluate`] pass [`EvalVars::Map`].
+#[derive(Copy, Clone)]
+pub(crate) enum EvalVars<'a> {
+    File {
+        name: &'a str,
+        path: &'a str,
+        parent: Option<&'a str>,
+        ext: &'a str,
+        basename: &'a str,
+    },
+    Map(&'a HashMap<String, Value>),
+}
+
+impl EvalVars<'_> {
+    fn get(&self, name: &str) -> Option<Value> {
+        match self {
+            Self::File {
+                name: file_name,
+                path,
+                parent,
+                ext,
+                basename,
+            } => match name {
+                "NAME" => Some(Value::String((*file_name).to_string())),
+                "PATH" => Some(Value::String((*path).to_string())),
+                "PARENT" => parent.map(|p| Value::String(p.to_string())),
+                "EXT" => Some(Value::String((*ext).to_string())),
+                "BASENAME" => Some(Value::String((*basename).to_string())),
+                _ => None,
+            },
+            Self::Map(map) => map.get(name).cloned(),
+        }
+    }
+}
+
+/// Zero-allocation crate-internal evaluation context.
+///
+/// Copying an `EvalContext` to bind `$item` inside `any()`/`all()`/`map()`/
+/// `filter()` is a cheap stack copy rather than cloning a `HashMap`.
+#[derive(Copy, Clone)]
+pub(crate) struct EvalContext<'a> {
+    pub vars: EvalVars<'a>,
+    pub path: &'a Path,
+    pub is_dir: Option<bool>,
+    pub root_dir: Option<&'a Path>,
+    pub custom_matchers: &'a HashMap<String, Expression>,
+    pub item_context: Option<&'a Value>,
+    pub fs_cache: Option<&'a FsCache>,
+    pub dir_cache: Option<&'a DirCache>,
+    pub regex_cache: Option<&'a RegexCache>,
+    pub glob_cache: Option<&'a GlobCache>,
+}
+
+impl<'a> EvalContext<'a> {
+    pub(crate) fn from_public(ctx: &'a EvaluationContext<'a>) -> Self {
+        Self {
+            vars: EvalVars::Map(&ctx.variables),
+            path: ctx.path,
+            is_dir: None,
+            root_dir: None,
+            custom_matchers: ctx.custom_matchers,
+            item_context: ctx.item_context.as_ref(),
+            fs_cache: ctx.fs_cache,
+            dir_cache: None,
+            regex_cache: ctx.regex_cache,
+            glob_cache: None,
+        }
+    }
+
+    pub(crate) fn with_item(self, item: &'a Value) -> Self {
+        Self {
+            item_context: Some(item),
+            ..self
+        }
+    }
+
+    pub(crate) fn path_is_dir(&self) -> bool {
+        self.is_dir.unwrap_or_else(|| self.path.is_dir())
+    }
+}
+
 /// Evaluates a parsed rule or custom-matcher expression against `context`.
 ///
 /// # Errors
@@ -104,20 +201,21 @@ pub fn evaluate(
     expr: &Expression,
     context: &EvaluationContext,
 ) -> std::result::Result<Value, crate::Error> {
-    evaluate_impl(expr, context).map_err(|e| crate::Error::Dsl(format!("{e:#}")))
+    let internal = EvalContext::from_public(context);
+    evaluate_impl(expr, &internal).map_err(|e| crate::Error::Dsl(format!("{e:#}")))
 }
 
 /// Implementation behind [`evaluate`]; kept separate (and anyhow-based)
 /// because it recurses into itself and into `dsl::functions`, where the
 /// surrounding `anyhow::Context` chaining is more convenient than
 /// converting back and forth through [`crate::Error`] on every call.
-pub(crate) fn evaluate_impl(expr: &Expression, context: &EvaluationContext) -> Result<Value> {
+pub(crate) fn evaluate_impl(expr: &Expression, context: &EvalContext) -> Result<Value> {
     match expr {
         Expression::Variable(name) => {
-            if let Some(value) = context.variables.get(name) {
-                Ok(value.clone())
+            if let Some(value) = context.vars.get(name) {
+                Ok(value)
             } else if name == "item" {
-                if let Some(item) = context.item_context.as_ref() {
+                if let Some(item) = context.item_context {
                     Ok(item.clone())
                 } else {
                     Err(anyhow::anyhow!("Unknown variable: {name}"))
@@ -278,7 +376,7 @@ pub(crate) fn evaluate_impl(expr: &Expression, context: &EvaluationContext) -> R
                     }
                     StringTemplatePart::Expression(expr) => {
                         let value = evaluate_impl(expr, context)?;
-                        result.push_str(&value.to_string());
+                        let _ = write!(result, "{value}");
                     }
                 }
             }
@@ -289,36 +387,31 @@ pub(crate) fn evaluate_impl(expr: &Expression, context: &EvaluationContext) -> R
         Expression::Index { expr, index } => {
             let expr_value = evaluate_impl(expr, context)?;
             let index_value = evaluate_impl(index, context)?;
-            let expr_clone = expr_value.clone();
-            let index_clone = index_value.clone();
 
-            match (expr_value, index_value) {
+            match (&expr_value, &index_value) {
                 (Value::List(items), Value::Integer(i)) => {
                     // try_from rejects negatives outright, so a negative
                     // index can never wrap into a huge usize and index past
                     // the end of the list
-                    match usize::try_from(i).ok().and_then(|i| items.get(i)) {
+                    match usize::try_from(*i).ok().and_then(|idx| items.get(idx)) {
                         Some(item) => Ok(item.clone()),
                         None => Err(anyhow::anyhow!(
-                            "Index out of bounds: {} for list of length {}",
-                            i,
+                            "Index out of bounds: {i} for list of length {}",
                             items.len()
                         )),
                     }
                 }
                 (Value::String(s), Value::Integer(i)) => {
-                    let chars: Vec<char> = s.chars().collect();
-                    match usize::try_from(i).ok().and_then(|i| chars.get(i)) {
+                    match usize::try_from(*i).ok().and_then(|idx| s.chars().nth(idx)) {
                         Some(c) => Ok(Value::String(c.to_string())),
                         None => Err(anyhow::anyhow!(
-                            "Index out of bounds: {} for string of length {}",
-                            i,
-                            chars.len()
+                            "Index out of bounds: {i} for string of length {}",
+                            s.chars().count()
                         )),
                     }
                 }
                 _ => Err(anyhow::anyhow!(
-                    "Cannot index into {expr_clone:?} with {index_clone:?}"
+                    "Cannot index into {expr_value:?} with {index_value:?}"
                 )),
             }
         }

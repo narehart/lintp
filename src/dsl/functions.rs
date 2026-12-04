@@ -1,11 +1,12 @@
 use anyhow::{Context, Result};
 use glob::Pattern;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use crate::dsl::ast::Expression;
-use crate::dsl::evaluator::{EvaluationContext, Value};
+use crate::dsl::evaluator::{DirCache, EvalContext, EvaluationContext, GlobCache, Value};
 use crate::dsl::parser::parse_expression_impl;
-use crate::util::forward_slashes;
+use crate::util::forward_slashes_cow;
 
 /// Applies a collection function (any/all/map/filter), whose lambda argument
 /// arrives unevaluated so `$item` can be bound per element.
@@ -17,7 +18,7 @@ pub(crate) fn call_lambda_function_impl(
     name: &str,
     collection: &Value,
     lambda: &Expression,
-    context: &EvaluationContext,
+    context: &EvalContext,
 ) -> Result<Value> {
     let Value::List(list) = collection else {
         return Err(anyhow::anyhow!("{name}() first argument must be a list"));
@@ -66,22 +67,83 @@ pub(crate) fn call_lambda_function_impl(
     }
 }
 
-fn eval_with_item(lambda: &Expression, item: &Value, context: &EvaluationContext) -> Result<Value> {
-    let item_context = EvaluationContext {
-        variables: context.variables.clone(),
-        path: context.path,
-        custom_matchers: context.custom_matchers,
-        item_context: Some(item.clone()),
-        fs_cache: context.fs_cache,
-        regex_cache: context.regex_cache,
-    };
-
+fn eval_with_item(lambda: &Expression, item: &Value, context: &EvalContext) -> Result<Value> {
+    let item_context = context.with_item(item);
     crate::dsl::evaluator::evaluate_impl(lambda, &item_context)
+}
+
+/// Compile a glob pattern, reusing the per-run cache when available so
+/// `matches(s, "glob*")` and directory-entry filters don't recompile on every file.
+fn compile_glob(pattern: &str, cache: Option<&GlobCache>) -> Result<Pattern> {
+    if let Some(cache) = cache {
+        if let Some(compiled) = cache.borrow().get(pattern) {
+            return Ok(compiled.clone());
+        }
+    }
+
+    let compiled =
+        Pattern::new(pattern).map_err(|e| anyhow::anyhow!("Invalid glob pattern: {e}"))?;
+
+    if let Some(cache) = cache {
+        cache
+            .borrow_mut()
+            .insert(pattern.to_string(), compiled.clone());
+    }
+
+    Ok(compiled)
+}
+
+/// True when `pattern` matches direct entries of a single directory (no path
+/// separators, no recursive `**`, and not `.`/`..`).
+fn is_single_level_pattern(pattern: &str) -> bool {
+    !pattern.is_empty()
+        && !pattern.contains(['/', '\\'])
+        && !pattern.contains("**")
+        && pattern != "."
+        && pattern != ".."
+}
+
+/// Read and sort a directory's immediate UTF-8 entry names once per directory.
+fn read_dir_entries(dir: &Path, cache: Option<&DirCache>) -> Rc<[String]> {
+    if let Some(cache) = cache {
+        if let Some(entries) = cache.borrow().get(dir) {
+            return Rc::clone(entries);
+        }
+    }
+
+    let mut names = Vec::new();
+    if let Ok(read_dir) = std::fs::read_dir(dir) {
+        for entry in read_dir.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names.sort_unstable();
+    let entries: Rc<[String]> = Rc::from(names);
+
+    if let Some(cache) = cache {
+        cache
+            .borrow_mut()
+            .insert(dir.to_path_buf(), Rc::clone(&entries));
+    }
+
+    entries
+}
+
+/// Build an escaped glob pattern for `base/pattern` so glob metacharacters in
+/// ancestor directory names (such as Next.js `[id]` routes) are treated as
+/// literal path segments rather than character classes.
+fn build_escaped_glob(base: &Path, pattern: &str) -> String {
+    let base_display = base.display().to_string();
+    let base_slashed = forward_slashes_cow(&base_display);
+    let pat_slashed = forward_slashes_cow(pattern);
+    format!("{}/{}", Pattern::escape(&base_slashed), pat_slashed)
 }
 
 /// Run a glob, using the run-wide cache when one is available so repeated
 /// lookups of the same pattern don't re-read the filesystem.
-fn glob_paths(pattern: &str, context: &EvaluationContext) -> Result<Vec<PathBuf>> {
+fn glob_paths(pattern: &str, context: &EvalContext) -> Result<Vec<PathBuf>> {
     if let Some(cache) = context.fs_cache {
         if let Some(paths) = cache.borrow().get(pattern) {
             return Ok(paths.clone());
@@ -100,6 +162,74 @@ fn glob_paths(pattern: &str, context: &EvaluationContext) -> Result<Vec<PathBuf>
     }
 
     Ok(paths)
+}
+
+/// Resolved result of a filesystem pattern lookup, shared between list-producing
+/// (`siblings`/`children`/`find`) and count-only (`exists`) built-ins.
+enum FsMatch {
+    ExactFound(String),
+    ExactMissing,
+    SingleGlob {
+        entries: Rc<[String]>,
+        pattern: Pattern,
+    },
+    MultiGlob(Vec<PathBuf>),
+}
+
+/// Resolve `pattern` under `base`. Single-level patterns read `base` once via
+/// `DirCache` (immune to glob metacharacters like `[id]` in `base` and avoiding
+/// per-file `glob::glob` syscalls).
+fn resolve_fs_match(base: &Path, pattern: &str, context: &EvalContext) -> Result<FsMatch> {
+    if is_single_level_pattern(pattern) {
+        let entries = read_dir_entries(base, context.dir_cache);
+        if !pattern.contains(['*', '?', '[']) {
+            return if entries
+                .binary_search_by(|s| s.as_str().cmp(pattern))
+                .is_ok()
+            {
+                Ok(FsMatch::ExactFound(pattern.to_string()))
+            } else {
+                Ok(FsMatch::ExactMissing)
+            };
+        }
+        let compiled = compile_glob(pattern, context.glob_cache)?;
+        return Ok(FsMatch::SingleGlob {
+            entries,
+            pattern: compiled,
+        });
+    }
+
+    let glob_pattern = build_escaped_glob(base, pattern);
+    Ok(FsMatch::MultiGlob(glob_paths(&glob_pattern, context)?))
+}
+
+fn match_entry_names(base: &Path, pattern: &str, context: &EvalContext) -> Result<Vec<Value>> {
+    match resolve_fs_match(base, pattern, context)? {
+        FsMatch::ExactFound(name) => Ok(vec![Value::String(name)]),
+        FsMatch::ExactMissing => Ok(Vec::new()),
+        FsMatch::SingleGlob { entries, pattern } => Ok(entries
+            .iter()
+            .filter(|name| pattern.matches(name))
+            .map(|name| Value::String(name.clone()))
+            .collect()),
+        FsMatch::MultiGlob(paths) => Ok(paths
+            .iter()
+            .filter_map(|path| path.file_name())
+            .filter_map(|name| name.to_str())
+            .map(|name| Value::String(name.to_string()))
+            .collect()),
+    }
+}
+
+fn count_matching_entries(base: &Path, pattern: &str, context: &EvalContext) -> Result<usize> {
+    match resolve_fs_match(base, pattern, context)? {
+        FsMatch::ExactFound(_) => Ok(1),
+        FsMatch::ExactMissing => Ok(0),
+        FsMatch::SingleGlob { entries, pattern } => {
+            Ok(entries.iter().filter(|name| pattern.matches(name)).count())
+        }
+        FsMatch::MultiGlob(paths) => Ok(paths.len()),
+    }
 }
 
 /// Flatten an internal anyhow error into the crate's public error type, which
@@ -158,7 +288,8 @@ pub fn call_function(
     args: &[Value],
     context: &EvaluationContext,
 ) -> std::result::Result<Value, crate::Error> {
-    into_dsl_error(call_function_impl(name, args, context))
+    let internal = EvalContext::from_public(context);
+    into_dsl_error(call_function_impl(name, args, &internal))
 }
 
 /// Implementation behind [`call_function`]; kept separate (and
@@ -168,7 +299,7 @@ pub fn call_function(
 pub(crate) fn call_function_impl(
     name: &str,
     args: &[Value],
-    context: &EvaluationContext,
+    context: &EvalContext,
 ) -> Result<Value> {
     match name {
         "matches" => binary_function(
@@ -179,8 +310,7 @@ pub(crate) fn call_function_impl(
                 (Value::String(s), Value::Regex(re)) => Some(Ok(Value::Boolean(re.is_match(s)))),
                 // A string pattern is treated as a glob
                 (Value::String(s), Value::String(pattern)) => Some(
-                    Pattern::new(pattern)
-                        .map_err(|e| anyhow::anyhow!("Invalid glob pattern: {e}"))
+                    compile_glob(pattern, context.glob_cache)
                         .map(|glob| Value::Boolean(glob.matches(s))),
                 ),
                 _ => None,
@@ -254,33 +384,31 @@ pub(crate) fn call_function_impl(
                         string_arg(args, 0, "children() argument must be a string pattern")?;
 
                     // A file has no children; only directories can match
-                    if !context.path.is_dir() {
+                    if !context.path_is_dir() {
                         return Ok(Value::List(Vec::new()));
                     }
                     (context.path.to_path_buf(), pattern)
                 }
                 _ => {
                     expect_args(name, args, 2)?;
+                    let raw_dir =
+                        string_arg(args, 0, "find() first argument must be a directory path")?;
+                    let dir_path = Path::new(raw_dir);
+                    // Resolve relative paths against the linted root when run
+                    // via run_lint(), so `lintp /path/to/project` with
+                    // `find(".", ...)` searches that project rather than CWD.
+                    let resolved = match context.root_dir {
+                        Some(root) if dir_path.is_relative() => root.join(dir_path),
+                        _ => dir_path.to_path_buf(),
+                    };
                     (
-                        PathBuf::from(string_arg(
-                            args,
-                            0,
-                            "find() first argument must be a directory path",
-                        )?),
+                        resolved,
                         string_arg(args, 1, "find() second argument must be a string pattern")?,
                     )
                 }
             };
 
-            let glob_pattern = forward_slashes(&format!("{}/{}", base.display(), pattern));
-            Ok(Value::List(
-                glob_paths(&glob_pattern, context)?
-                    .iter()
-                    .filter_map(|path| path.file_name())
-                    .filter_map(|name| name.to_str())
-                    .map(|name| Value::String(name.to_string()))
-                    .collect(),
-            ))
+            Ok(Value::List(match_entry_names(&base, pattern, context)?))
         }
         "any" | "all" | "map" | "filter" => string_lambda_function(name, args, context),
         "count" => count_function(args),
@@ -305,7 +433,7 @@ fn bound_arg(args: &[Value], index: usize, position: &str, default: usize) -> Re
     }
 }
 
-fn exists_function(args: &[Value], context: &EvaluationContext) -> Result<Value> {
+fn exists_function(args: &[Value], context: &EvalContext) -> Result<Value> {
     if args.is_empty() || args.len() > 3 {
         return Err(anyhow::anyhow!("exists() requires 1-3 arguments"));
     }
@@ -317,15 +445,13 @@ fn exists_function(args: &[Value], context: &EvaluationContext) -> Result<Value>
     let max = bound_arg(args, 2, "third", usize::MAX)?;
 
     // Get parent directory
-    let parent = if context.path.is_dir() {
+    let parent = if context.path_is_dir() {
         context.path
     } else {
         context.path.parent().unwrap_or(Path::new("."))
     };
 
-    // Count matching files
-    let glob_pattern = forward_slashes(&format!("{}/{}", parent.display(), pattern));
-    let count = glob_paths(&glob_pattern, context)?.len();
+    let count = count_matching_entries(parent, pattern, context)?;
 
     // Check if count is within range
     Ok(Value::Boolean(count >= min && count <= max))
@@ -333,11 +459,7 @@ fn exists_function(args: &[Value], context: &EvaluationContext) -> Result<Value>
 
 /// Back-compat shim: a lambda that arrives as an already-evaluated string
 /// value (e.g. from a string template) is parsed and delegated.
-fn string_lambda_function(
-    name: &str,
-    args: &[Value],
-    context: &EvaluationContext,
-) -> Result<Value> {
+fn string_lambda_function(name: &str, args: &[Value], context: &EvalContext) -> Result<Value> {
     if args.len() != 2 {
         return Err(anyhow::anyhow!("{name}() requires 2 arguments"));
     }

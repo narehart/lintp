@@ -891,3 +891,198 @@ lintp:
 
     Ok(())
 }
+
+/// Directories with glob metacharacters (Next.js `[id]`, `SvelteKit` `[...slug]`)
+/// must work with `exists()`, `siblings()`, and multi-level globs instead of
+/// interpreting `[id]` as a glob character class.
+#[test]
+fn test_glob_metacharacters_in_directory_names() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let route_dir = temp.path().join("app").join("[id]");
+    let nested_dir = route_dir.join("sub");
+    std::fs::create_dir_all(&nested_dir)?;
+    std::fs::write(route_dir.join("page.tsx"), "")?;
+    std::fs::write(route_dir.join("layout.tsx"), "")?;
+    std::fs::write(nested_dir.join("helper.ts"), "")?;
+
+    let cfg_path = temp.path().join("lintp.yml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+lintp:
+  config:
+    .tsx: 'exists("layout.tsx") && count(siblings("*.tsx")) >= 1'
+    "app/*":
+      .tsx: 'exists("layout.tsx") && exists("sub/*.ts")'
+  ignore:
+    - lintp.yml
+"#,
+    )?;
+    let config = lintp::config::load_config(&cfg_path)?;
+    let results = run_lint(temp.path(), &config, false)?;
+    let (_, failures) = count_results(&results);
+    assert_eq!(failures, 0, "got failures: {results:?}");
+
+    Ok(())
+}
+
+/// Regular files ending in `.dir` must not be matched by the `.dir` directory rule.
+#[test]
+fn test_regular_file_ending_in_dot_dir_does_not_match_dir_rule() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    std::fs::write(temp.path().join("BadName.dir"), "")?;
+    let cfg_path = temp.path().join("lintp.yml");
+    std::fs::write(
+        &cfg_path,
+        r"
+lintp:
+  config:
+    .dir: 'matches($BASENAME, /^[a-z]+$/)'
+  ignore:
+    - lintp.yml
+",
+    )?;
+    let config = lintp::config::load_config(&cfg_path)?;
+    let results = run_lint(temp.path(), &config, false)?;
+    let (_, failures) = count_results(&results);
+    assert_eq!(
+        failures, 0,
+        "regular .dir file should not match .dir rule: {results:?}"
+    );
+
+    Ok(())
+}
+
+/// Bare ignore entries like `node_modules` ignore nested directories too.
+#[test]
+fn test_bare_ignore_pattern_matches_nested_directories() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let nested = temp.path().join("pkg").join("node_modules");
+    std::fs::create_dir_all(&nested)?;
+    std::fs::write(nested.join("BadFile.js"), "")?;
+    let cfg_path = temp.path().join("lintp.yml");
+    std::fs::write(
+        &cfg_path,
+        r"
+lintp:
+  config:
+    .js: 'matches($BASENAME, /^[a-z]+$/)'
+  ignore:
+    - node_modules
+    - lintp.yml
+",
+    )?;
+    let config = lintp::config::load_config(&cfg_path)?;
+    let results = run_lint(temp.path(), &config, false)?;
+    let (_, failures) = count_results(&results);
+    assert_eq!(
+        failures, 0,
+        "nested node_modules should be ignored: {results:?}"
+    );
+
+    Ok(())
+}
+
+/// Passing a single file to `run_lint` lints that file instead of returning 0 results.
+#[test]
+fn test_run_lint_on_single_file() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let bad = temp.path().join("BadFile.js");
+    std::fs::write(&bad, "")?;
+    let cfg_path = temp.path().join("lintp.yml");
+    std::fs::write(
+        &cfg_path,
+        r"
+lintp:
+  config:
+    .js: 'matches($BASENAME, /^[a-z]+$/)'
+",
+    )?;
+    let config = lintp::config::load_config(&cfg_path)?;
+    let results = run_lint(&bad, &config, false)?;
+    assert_eq!(results.len(), 1);
+    assert!(matches!(&results[0], LintResult::Failure { rule, .. } if rule == ".js"));
+
+    Ok(())
+}
+
+/// `find(".", ...)` resolves relative to the linted root directory, not CWD.
+#[test]
+fn test_find_resolves_relative_to_linted_root() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    std::fs::write(temp.path().join("marker.txt"), "")?;
+    std::fs::write(temp.path().join("app.js"), "")?;
+    let cfg_path = temp.path().join("lintp.yml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+lintp:
+  config:
+    .js: 'in("marker.txt", find(".", "*.txt"))'
+  ignore:
+    - lintp.yml
+"#,
+    )?;
+    let config = lintp::config::load_config(&cfg_path)?;
+    let results = run_lint(temp.path(), &config, false)?;
+    let (_, failures) = count_results(&results);
+    assert_eq!(
+        failures, 0,
+        "find(\".\", ...) should search temp root: {results:?}"
+    );
+
+    Ok(())
+}
+
+/// Composed custom matchers (`rule: "composed"` where `composed: "a && b"`)
+/// expand their failing conjuncts in `(failed: ...)`, and `explain_path`
+/// reports scope, rule, variables, and ignored status accurately.
+#[test]
+fn test_explain_failure_unwraps_composed_matcher_and_explain_path() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    std::fs::create_dir_all(temp.path().join("src"))?;
+    let bad = temp.path().join("src").join("BadName.js");
+    std::fs::write(&bad, "")?;
+    let ignored_dir = temp.path().join("dist");
+    std::fs::create_dir_all(&ignored_dir)?;
+    let ignored_file = ignored_dir.join("out.js");
+    std::fs::write(&ignored_file, "")?;
+
+    let cfg_path = temp.path().join("lintp.yml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+lintp:
+  custom-matchers:
+    lower: 'matches($BASENAME, /^[a-z]+$/)'
+    js-ext: '$EXT == "js"'
+    composed: 'lower && js-ext'
+  config:
+    "src/*":
+      .js: "composed"
+  ignore:
+    - dist
+    - lintp.yml
+"#,
+    )?;
+    let config = lintp::config::load_config(&cfg_path)?;
+
+    let exp = lintp::lint::explain_path(temp.path(), &bad, &config)?;
+    assert_eq!(exp.matched_scope.as_deref(), Some("src/*"));
+    assert_eq!(exp.rule_key.as_deref(), Some(".js"));
+    match exp.result {
+        Some(LintResult::Failure { message, .. }) => {
+            assert!(
+                message.contains("(failed: lower)"),
+                "composed matcher should report failing conjunct, got: {message}"
+            );
+        }
+        other => panic!("expected failure, got: {other:?}"),
+    }
+
+    let ign = lintp::lint::explain_path(temp.path(), &ignored_file, &config)?;
+    assert_eq!(ign.ignored_by.as_deref(), Some("dist"));
+    assert!(ign.result.is_none());
+
+    Ok(())
+}
