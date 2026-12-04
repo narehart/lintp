@@ -374,3 +374,89 @@ fn test_with_missing_config() -> Result<()> {
 
     Ok(())
 }
+
+/// Running `lintp /path/to/project` from a different working directory should
+/// automatically discover `/path/to/project/lintp.yml`.
+#[test]
+fn test_target_dir_discovers_its_own_config() -> Result<()> {
+    let test_project = create_test_project()?;
+    let other_dir = tempfile::tempdir()?;
+    let binary_path = PathBuf::from(env!("CARGO_BIN_EXE_lintp"));
+
+    let output = Command::new(&binary_path)
+        .current_dir(other_dir.path())
+        .arg(&test_project.root_path)
+        .output()?;
+
+    assert!(
+        output.status.success(),
+        "expected lintp <dir> from another cwd to find <dir>/lintp.yml, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+/// `--check-config` validates `lintp.yml` in human and JSON formats.
+#[test]
+fn test_check_config_flag() -> Result<()> {
+    let test_project = create_test_project()?;
+    let binary_path = PathBuf::from(env!("CARGO_BIN_EXE_lintp"));
+
+    let human = Command::new(&binary_path)
+        .current_dir(&test_project.root_path)
+        .arg("--check-config")
+        .output()?;
+    assert!(human.status.success());
+    assert!(String::from_utf8_lossy(&human.stdout).contains("Config is valid"));
+
+    let json = Command::new(&binary_path)
+        .current_dir(&test_project.root_path)
+        .args(["--check-config", "--format", "json"])
+        .output()?;
+    assert!(json.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&json.stdout)?;
+    assert_eq!(parsed["valid"], true);
+
+    Ok(())
+}
+
+/// `--explain <PATH>` prints scope/rule/variables and mirrors pass/fail exit code.
+#[test]
+fn test_explain_flag() -> Result<()> {
+    let test_project = create_test_project_with_errors()?;
+    let binary_path = PathBuf::from(env!("CARGO_BIN_EXE_lintp"));
+
+    let fail_out = Command::new(&binary_path)
+        .current_dir(&test_project.root_path)
+        .args(["--explain", "src/INVALID-CASE.js", "--format", "json"])
+        .output()?;
+    assert_eq!(fail_out.status.code(), Some(1));
+    let parsed: serde_json::Value = serde_json::from_slice(&fail_out.stdout)?;
+    assert_eq!(parsed["rule_key"], ".js");
+    assert_eq!(parsed["result"]["status"], "failure");
+
+    let pass_out = Command::new(&binary_path)
+        .current_dir(&test_project.root_path)
+        .args(["--explain", "src/index.js"])
+        .output()?;
+    assert!(pass_out.status.success());
+    assert!(String::from_utf8_lossy(&pass_out.stdout).contains("Outcome:"));
+
+    Ok(())
+}
+
+/// Passing a single file on the CLI checks that file rather than exiting 0 on 0 files.
+#[test]
+fn test_single_file_cli_target() -> Result<()> {
+    let test_project = create_test_project_with_errors()?;
+    let binary_path = PathBuf::from(env!("CARGO_BIN_EXE_lintp"));
+
+    let output = Command::new(&binary_path)
+        .current_dir(&test_project.root_path)
+        .arg("src/INVALID-CASE.js")
+        .output()?;
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("INVALID-CASE.js"));
+    Ok(())
+}

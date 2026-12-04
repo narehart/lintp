@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 /// Normalize a path-like string to forward slashes.
 ///
 /// `Path::display()` on Windows renders `\`-separated paths, but every
@@ -12,6 +14,17 @@
 #[must_use]
 pub fn forward_slashes(s: &str) -> String {
     s.replace('\\', "/")
+}
+
+/// Zero-allocation variant of [`forward_slashes`] for crate-internal hot paths:
+/// borrows `s` unchanged when it contains no backslashes (the Unix fast path).
+#[must_use]
+pub(crate) fn forward_slashes_cow(s: &str) -> Cow<'_, str> {
+    if s.contains('\\') {
+        Cow::Owned(s.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(s)
+    }
 }
 
 #[cfg(test)]

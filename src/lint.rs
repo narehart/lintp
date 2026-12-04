@@ -1,5 +1,6 @@
 use anyhow::{Context as ErrorContext, Result};
 use glob::Pattern;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -7,9 +8,11 @@ use walkdir::WalkDir;
 
 use crate::config::{ParsedConfig, RuleEntry};
 use crate::dsl::ast::{BinaryOperator, Expression};
-use crate::dsl::evaluator::{evaluate, EvaluationContext, FsCache, RegexCache, Value};
+use crate::dsl::evaluator::{
+    evaluate_impl, DirCache, EvalContext, EvalVars, FsCache, GlobCache, RegexCache, Value,
+};
 use crate::dsl::parser::parse_expression;
-use crate::util::forward_slashes;
+use crate::util::forward_slashes_cow;
 
 /// Outcome of checking a single file or directory against its applicable
 /// rule.
@@ -33,20 +36,125 @@ pub enum LintResult {
     },
 }
 
-/// Caches threaded through an entire lint run so repeated work — parsing a
-/// rule string, compiling a regex, reading a glob'd directory — happens
-/// once per distinct input rather than once per file visited. Bundled into
-/// one struct so passing them around doesn't blow out function arity.
-struct LintCaches<'a> {
-    rules: &'a mut HashMap<String, Expression>,
-    fs: &'a FsCache,
-    regex: &'a RegexCache,
+/// Detailed diagnostic explaining how a single path is resolved and evaluated
+/// against a [`ParsedConfig`], used by `lintp --explain <PATH>`.
+#[must_use]
+#[derive(Debug)]
+pub struct PathExplanation {
+    /// The path that was inspected.
+    pub path: PathBuf,
+    /// Whether the path is treated as a directory (including symlinked dirs).
+    pub is_dir: bool,
+    /// First `ignore:` pattern that excluded this path, if any.
+    pub ignored_by: Option<String>,
+    /// The matching path-scope glob from `config:`, or `None` if global rules won.
+    pub matched_scope: Option<String>,
+    /// The winning suffix/type key (`.ts`, `.dir`, `.*`), or `None` if no rule applied.
+    pub rule_key: Option<String>,
+    /// The raw DSL rule expression, if a rule applied.
+    pub rule_expr: Option<String>,
+    /// Built-in variable values visible to the rule (`NAME`, `BASENAME`, `EXT`, `PATH`, `PARENT`).
+    pub variables: Vec<(&'static str, String)>,
+    /// The final lint outcome (when not ignored).
+    pub result: Option<LintResult>,
 }
 
-/// Walk `dir` and check every file and directory against `config`'s rules,
-/// returning one [`LintResult`] per visited path (after ignore patterns are
-/// applied). A per-path I/O error (e.g. a permission-denied subdirectory) is
-/// reported as a [`LintResult::Failure`] rather than aborting the run.
+/// Compiled ignore and path-scope patterns prepared once per run.
+struct CompiledMatchers<'a> {
+    ignore: Vec<Pattern>,
+    path_rules: Vec<(Pattern, &'a HashMap<String, RuleEntry>)>,
+}
+
+impl<'a> CompiledMatchers<'a> {
+    fn compile(config: &'a ParsedConfig) -> std::result::Result<Self, crate::Error> {
+        let ignore = config
+            .raw
+            .lintp
+            .ignore
+            .iter()
+            .map(|pattern| {
+                Pattern::new(pattern).map_err(|e| crate::Error::Glob {
+                    kind: "ignore pattern",
+                    pattern: pattern.clone(),
+                    source: e,
+                })
+            })
+            .collect::<std::result::Result<Vec<Pattern>, crate::Error>>()?;
+
+        let mut path_rules: Vec<(Pattern, &HashMap<String, RuleEntry>)> = config
+            .raw
+            .lintp
+            .config
+            .path_rules
+            .iter()
+            .map(|(glob_pattern, pattern_rules)| {
+                Pattern::new(glob_pattern)
+                    .map(|pattern| (pattern, pattern_rules))
+                    .map_err(|e| crate::Error::Glob {
+                        kind: "path-rule glob",
+                        pattern: glob_pattern.clone(),
+                        source: e,
+                    })
+            })
+            .collect::<std::result::Result<Vec<_>, crate::Error>>()?;
+
+        // Overlapping scopes merge in order, later entries overwriting earlier
+        // ones, so sort ascending by specificity (pattern length, then text):
+        // when both src/* and src/ui/* match, src/ui/* wins — deterministically.
+        path_rules.sort_by(|(a, _), (b, _)| {
+            (a.as_str().len(), a.as_str()).cmp(&(b.as_str().len(), b.as_str()))
+        });
+
+        Ok(Self { ignore, path_rules })
+    }
+}
+
+/// Caches threaded through an entire lint run so repeated work — parsing a
+/// rule string, compiling a regex or glob, reading a directory — happens
+/// once per distinct input rather than once per file visited.
+struct LintCaches<'a> {
+    preparsed_rules: &'a HashMap<String, Expression>,
+    lazy_rules: HashMap<String, Expression>,
+    fs: FsCache,
+    dirs: DirCache,
+    regex: RegexCache,
+    globs: GlobCache,
+}
+
+impl<'a> LintCaches<'a> {
+    fn new(preparsed_rules: &'a HashMap<String, Expression>) -> Self {
+        Self {
+            preparsed_rules,
+            lazy_rules: HashMap::new(),
+            fs: FsCache::default(),
+            dirs: DirCache::default(),
+            regex: RegexCache::default(),
+            globs: GlobCache::default(),
+        }
+    }
+
+    fn ensure_rule_parsed(&mut self, rule_str: &str) -> Result<()> {
+        if self.preparsed_rules.contains_key(rule_str) || self.lazy_rules.contains_key(rule_str) {
+            return Ok(());
+        }
+        let expr = parse_expression(rule_str)
+            .with_context(|| format!("Failed to parse rule: {rule_str}"))?;
+        self.lazy_rules.insert(rule_str.to_string(), expr);
+        Ok(())
+    }
+
+    fn get_rule_expr(&self, rule_str: &str) -> &Expression {
+        self.preparsed_rules
+            .get(rule_str)
+            .unwrap_or_else(|| &self.lazy_rules[rule_str])
+    }
+}
+
+/// Walk `dir` (or check `dir` directly if it is a single file) and validate
+/// every visited path against `config`'s rules, returning one [`LintResult`]
+/// per path in deterministic sorted order (after ignore patterns are applied).
+/// A per-path I/O error (e.g. a permission-denied subdirectory) is reported as
+/// a [`LintResult::Failure`] rather than aborting the run.
 ///
 /// # Errors
 ///
@@ -60,72 +168,47 @@ pub fn run_lint(
     config: &ParsedConfig,
     verbose: bool,
 ) -> std::result::Result<Vec<LintResult>, crate::Error> {
+    let compiled = CompiledMatchers::compile(config)?;
+    let mut caches = LintCaches::new(&config.parsed_rules);
+
+    // Passing a single file (e.g. from pre-commit / lint-staged) checks that
+    // file directly instead of returning 0 results from `min_depth(1)`.
+    if std::fs::metadata(dir).is_ok_and(|meta| meta.is_file()) {
+        let name = path_file_name(dir)?;
+        let root_dir = dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let rel_path = Path::new(name.as_ref());
+        if first_matching_ignore(rel_path, &compiled.ignore).is_some() {
+            return Ok(Vec::new());
+        }
+        if verbose {
+            println!("Checking: {}", rel_path.display());
+        }
+        let result = check_single_path(
+            dir,
+            rel_path,
+            &name,
+            false,
+            root_dir,
+            config,
+            &compiled.path_rules,
+            &mut caches,
+        )?;
+        return Ok(vec![result]);
+    }
+
     let mut results = Vec::new();
 
-    let ignore_patterns: Vec<Pattern> = config
-        .raw
-        .lintp
-        .ignore
-        .iter()
-        .map(|pattern| {
-            Pattern::new(pattern).map_err(|e| crate::Error::Glob {
-                kind: "ignore pattern",
-                pattern: pattern.clone(),
-                source: e,
-            })
-        })
-        .collect::<std::result::Result<Vec<Pattern>, crate::Error>>()?;
-
-    // Compile path-rule globs once instead of once per visited file
-    let mut path_rule_patterns: Vec<(Pattern, &HashMap<String, RuleEntry>)> = config
-        .raw
-        .lintp
-        .config
-        .path_rules
-        .iter()
-        .map(|(glob_pattern, pattern_rules)| {
-            Pattern::new(glob_pattern)
-                .map(|pattern| (pattern, pattern_rules))
-                .map_err(|e| crate::Error::Glob {
-                    kind: "path-rule glob",
-                    pattern: glob_pattern.clone(),
-                    source: e,
-                })
-        })
-        .collect::<std::result::Result<Vec<_>, crate::Error>>()?;
-    // Overlapping scopes merge in order, later entries overwriting earlier
-    // ones, so sort ascending by specificity (pattern length, then text):
-    // when both src/* and src/ui/* match, src/ui/* wins — deterministically.
-    // Map iteration order would make the winner random per run.
-    path_rule_patterns.sort_by(|(a, _), (b, _)| {
-        (a.as_str().len(), a.as_str()).cmp(&(b.as_str().len(), b.as_str()))
-    });
-
-    // Rules are pre-parsed at config load; anything else (e.g. configs
-    // constructed programmatically) parses once here and is reused
-    let mut rule_cache: HashMap<String, Expression> = config.parsed_rules.clone();
-
-    // Glob results are cached across files: a siblings("*") rule evaluated
-    // for every file in a directory reads that directory once, not O(n) times
-    let fs_cache: FsCache = FsCache::default();
-
-    // Regexes are compiled once per distinct pattern and reused across every
-    // file evaluated against a rule, instead of recompiling on every call
-    let regex_cache: RegexCache = RegexCache::default();
-
-    let mut caches = LintCaches {
-        rules: &mut rule_cache,
-        fs: &fs_cache,
-        regex: &regex_cache,
-    };
-
-    // Process all files and directories
+    // Process all files and directories in deterministic lexicographical order.
     for entry in WalkDir::new(dir)
         .min_depth(1)
+        .sort_by_file_name()
         .into_iter()
         .filter_entry(|e| {
             if let Ok(rel_path) = e.path().strip_prefix(dir) {
-                !is_ignored(rel_path, &ignore_patterns)
+                first_matching_ignore(rel_path, &compiled.ignore).is_none()
             } else {
                 true // If we can't get relative path, don't ignore
             }
@@ -159,21 +242,7 @@ pub fn run_lint(
             println!("Checking: {}", rel_path.display());
         }
 
-        // Find applicable rules for this path
-        let applicable_rules = find_applicable_rules(
-            rel_path,
-            &config.raw.lintp.config.global_rules,
-            &path_rule_patterns,
-        );
-
-        // Apply rules. Unreachable in practice: `min_depth(1)` excludes the
-        // root, so every walked entry has a parent and thus a file name.
-        let name = path
-            .file_name()
-            .ok_or_else(|| {
-                crate::Error::Internal(format!("Walked path '{}' has no file name", path.display()))
-            })?
-            .to_string_lossy();
+        let name = path_file_name(path)?;
 
         // WalkDir already stat'd this entry to build it; asking the entry
         // instead of re-stat'ing `path` avoids a redundant syscall per file.
@@ -183,189 +252,359 @@ pub fn run_lint(
         // symlink (missing target) falls through and is treated as a file.
         let is_dir =
             entry.file_type().is_dir() || (entry.path_is_symlink() && entry.path().is_dir());
-        let result = apply_rules(
-            &name,
-            path,
-            is_dir,
-            &applicable_rules,
-            &config.parsed_matchers,
-            &mut caches,
-        )
-        .map_err(|e| crate::Error::Dsl(format!("{e:#}")))?;
 
+        let result = check_single_path(
+            path,
+            rel_path,
+            &name,
+            is_dir,
+            dir,
+            config,
+            &compiled.path_rules,
+            &mut caches,
+        )?;
         results.push(result);
     }
 
     Ok(results)
 }
 
-fn is_ignored(path: &Path, ignore_patterns: &[Pattern]) -> bool {
-    for pattern in ignore_patterns {
-        if pattern.matches_path(path) {
-            return true;
-        }
+/// Explain how a single `target` path (under `root`) is handled by `config`:
+/// whether it is ignored, which path scope and suffix rule apply, what built-in
+/// variables are bound, and whether the rule passes or fails.
+///
+/// # Errors
+///
+/// Returns [`crate::Error::Glob`] if a config glob fails to compile,
+/// [`crate::Error::Dsl`] if the matched rule fails to parse or evaluate, or
+/// [`crate::Error::Internal`] if `target` has no file name.
+pub fn explain_path(
+    root: &Path,
+    target: &Path,
+    config: &ParsedConfig,
+) -> std::result::Result<PathExplanation, crate::Error> {
+    let compiled = CompiledMatchers::compile(config)?;
+    let mut caches = LintCaches::new(&config.parsed_rules);
+
+    let rel_path = target.strip_prefix(root).unwrap_or(target);
+    let name = path_file_name(target)?;
+    let is_dir = target.is_dir();
+
+    // Check every ancestor prefix of `rel_path` as well as `rel_path` itself,
+    // matching WalkDir's `filter_entry` pruning behavior.
+    let ignored_by = rel_path
+        .ancestors()
+        .filter(|p| !p.as_os_str().is_empty())
+        .find_map(|prefix| first_matching_ignore(prefix, &compiled.ignore))
+        .map(|p| p.as_str().to_string());
+
+    let extracted = ExtractedVars::from_path(target, &name);
+    let variables = vec![
+        ("NAME", name.to_string()),
+        ("BASENAME", extracted.basename.to_string()),
+        ("EXT", extracted.ext.to_string()),
+        ("PATH", extracted.path.to_string()),
+        (
+            "PARENT",
+            extracted.parent.as_deref().unwrap_or("").to_string(),
+        ),
+    ];
+
+    if ignored_by.is_some() {
+        return Ok(PathExplanation {
+            path: target.to_path_buf(),
+            is_dir,
+            ignored_by,
+            matched_scope: None,
+            rule_key: None,
+            rule_expr: None,
+            variables,
+            result: None,
+        });
     }
 
-    false
+    let matched = find_matching_rule(
+        rel_path,
+        &name,
+        is_dir,
+        &config.raw.lintp.config.global_rules,
+        &compiled.path_rules,
+    );
+
+    let (matched_scope, rule_key, rule_expr, result) = if let Some((scope, key, entry)) = matched {
+        let eval_result = evaluate_rule_entry(
+            target,
+            &name,
+            is_dir,
+            root,
+            key,
+            entry,
+            &config.parsed_matchers,
+            &mut caches,
+        )
+        .map_err(|e| crate::Error::Dsl(format!("{e:#}")))?;
+
+        (
+            scope.map(ToString::to_string),
+            Some(key.to_string()),
+            Some(entry.rule.clone()),
+            Some(eval_result),
+        )
+    } else {
+        (
+            None,
+            None,
+            None,
+            Some(LintResult::Success(target.to_path_buf())),
+        )
+    };
+
+    Ok(PathExplanation {
+        path: target.to_path_buf(),
+        is_dir,
+        ignored_by: None,
+        matched_scope,
+        rule_key,
+        rule_expr,
+        variables,
+        result,
+    })
 }
 
-/// Borrows rather than clones: the returned map holds references into
-/// `global_rules`/`path_rule_patterns`, both of which live for the whole
-/// lint run, so there is no need to clone a `RuleEntry` — or the whole
-/// global-rules map — for every single file visited.
-fn find_applicable_rules<'a>(
-    path: &Path,
-    global_rules: &'a HashMap<String, RuleEntry>,
-    path_rule_patterns: &'a [(Pattern, &'a HashMap<String, RuleEntry>)],
-) -> HashMap<&'a str, &'a RuleEntry> {
-    let mut rules: HashMap<&str, &RuleEntry> =
-        global_rules.iter().map(|(k, v)| (k.as_str(), v)).collect();
+fn path_file_name(path: &Path) -> std::result::Result<Cow<'_, str>, crate::Error> {
+    path.file_name()
+        .map(|n| n.to_string_lossy())
+        .ok_or_else(|| {
+            crate::Error::Internal(format!("Walked path '{}' has no file name", path.display()))
+        })
+}
 
-    // Find path-specific rules
-    for (pattern, pattern_rules) in path_rule_patterns {
-        if pattern.matches_path(path) {
-            // Merge pattern rules, overriding global rules
-            for (key, value) in *pattern_rules {
-                rules.insert(key.as_str(), value);
+/// Returns the first ignore pattern matching `rel_path`.
+///
+/// Bare patterns without a `/` (like `node_modules` or `.DS_Store`) match
+/// against the entry's filename anywhere in the tree as well as at the root;
+/// patterns containing a `/` match against the full relative path.
+fn first_matching_ignore<'a>(
+    rel_path: &Path,
+    ignore_patterns: &'a [Pattern],
+) -> Option<&'a Pattern> {
+    let file_name = rel_path.file_name().map(|n| n.to_string_lossy());
+    for pattern in ignore_patterns {
+        if pattern.matches_path(rel_path) {
+            return Some(pattern);
+        }
+        if !pattern.as_str().contains('/') {
+            if let Some(ref name) = file_name {
+                if pattern.matches(name) {
+                    return Some(pattern);
+                }
             }
         }
     }
 
-    rules
+    None
 }
 
-fn apply_rules(
+/// Resolve the winning `(scope, rule_key, rule_entry)` for a single path
+/// without allocating a per-file `HashMap`.
+///
+/// Precedence:
+/// - Directories match only `.dir` (most specific matching path scope overrides
+///   global).
+/// - Regular files never match `.dir`; they match the longest suffix key
+///   starting with `.` that `name` ends with (more specific matching path scope
+///   overrides an identical key from a less specific scope or global), falling
+///   back to `.*`.
+fn find_matching_rule<'a>(
+    rel_path: &Path,
     name: &str,
-    path: &Path,
     is_dir: bool,
-    rules: &HashMap<&str, &RuleEntry>,
+    global_rules: &'a HashMap<String, RuleEntry>,
+    path_rule_patterns: &'a [(Pattern, &'a HashMap<String, RuleEntry>)],
+) -> Option<(Option<&'a str>, &'a str, &'a RuleEntry)> {
+    if is_dir {
+        let mut matched = global_rules.get(".dir").map(|e| (None, ".dir", e));
+        for (pattern, rules) in path_rule_patterns {
+            if pattern.matches_path(rel_path) {
+                if let Some(entry) = rules.get(".dir") {
+                    matched = Some((Some(pattern.as_str()), ".dir", entry));
+                }
+            }
+        }
+        return matched;
+    }
+
+    let mut best_suffix: Option<(Option<&'a str>, &'a str, &'a RuleEntry)> = None;
+    let mut wildcard: Option<(Option<&'a str>, &'a RuleEntry)> = None;
+
+    let mut consider = |scope: Option<&'a str>, rules: &'a HashMap<String, RuleEntry>| {
+        if let Some(entry) = rules.get(".*") {
+            wildcard = Some((scope, entry));
+        }
+        for (key, entry) in rules {
+            if key.starts_with('.')
+                && key != ".dir"
+                && key != ".*"
+                && name.ends_with(key.as_str())
+                && best_suffix.is_none_or(|(_, best_key, _)| key.len() >= best_key.len())
+            {
+                best_suffix = Some((scope, key.as_str(), entry));
+            }
+        }
+    };
+
+    consider(None, global_rules);
+    for (pattern, rules) in path_rule_patterns {
+        if pattern.matches_path(rel_path) {
+            consider(Some(pattern.as_str()), rules);
+        }
+    }
+
+    best_suffix.or_else(|| wildcard.map(|(scope, entry)| (scope, ".*", entry)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_single_path(
+    path: &Path,
+    rel_path: &Path,
+    name: &str,
+    is_dir: bool,
+    root_dir: &Path,
+    config: &ParsedConfig,
+    path_rule_patterns: &[(Pattern, &HashMap<String, RuleEntry>)],
+    caches: &mut LintCaches,
+) -> std::result::Result<LintResult, crate::Error> {
+    let Some((_, rule_key, entry)) = find_matching_rule(
+        rel_path,
+        name,
+        is_dir,
+        &config.raw.lintp.config.global_rules,
+        path_rule_patterns,
+    ) else {
+        return Ok(LintResult::Success(path.to_path_buf()));
+    };
+
+    evaluate_rule_entry(
+        path,
+        name,
+        is_dir,
+        root_dir,
+        rule_key,
+        entry,
+        &config.parsed_matchers,
+        caches,
+    )
+    .map_err(|e| crate::Error::Dsl(format!("{e:#}")))
+}
+
+/// Borrowed/owned path-derived strings for `EvalVars::File` — avoids allocating
+/// on Unix where paths are UTF-8 and contain no backslashes.
+struct ExtractedVars<'a> {
+    path: Cow<'a, str>,
+    parent: Option<Cow<'a, str>>,
+    ext: Cow<'a, str>,
+    basename: Cow<'a, str>,
+}
+
+impl<'a> ExtractedVars<'a> {
+    fn from_path(path: &'a Path, _name: &'a str) -> Self {
+        let path_str = match path.to_str() {
+            Some(s) => forward_slashes_cow(s),
+            None => Cow::Owned(crate::util::forward_slashes(&path.display().to_string())),
+        };
+        let parent = path.parent().map(|p| match p.to_str() {
+            Some(s) => forward_slashes_cow(s),
+            None => Cow::Owned(crate::util::forward_slashes(&p.display().to_string())),
+        });
+        let ext = path
+            .extension()
+            .map_or(Cow::Borrowed(""), |e| e.to_string_lossy());
+        let basename = path
+            .file_stem()
+            .map_or(Cow::Borrowed(""), |s| s.to_string_lossy());
+
+        Self {
+            path: path_str,
+            parent,
+            ext,
+            basename,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_rule_entry(
+    path: &Path,
+    name: &str,
+    is_dir: bool,
+    root_dir: &Path,
+    rule_key: &str,
+    entry: &RuleEntry,
     custom_matchers: &HashMap<String, Expression>,
     caches: &mut LintCaches,
 ) -> Result<LintResult> {
-    // Setup evaluation context
-    let mut variables = HashMap::new();
-    variables.insert("NAME".to_string(), Value::String(name.to_string()));
-    // PATH and PARENT are exposed as strings: every documented usage is a
-    // string operation (contains($PATH, "/src/"), $PARENT == "."), and the
-    // string functions reject Path values. Forward-slash-normalized so
-    // `/`-based rules behave the same on Windows as on Unix.
-    variables.insert(
-        "PATH".to_string(),
-        Value::String(forward_slashes(&path.display().to_string())),
-    );
+    let extracted = ExtractedVars::from_path(path, name);
+    let rule_str = &entry.rule;
+    caches.ensure_rule_parsed(rule_str)?;
+    let rule_expr = caches.get_rule_expr(rule_str);
 
-    if let Some(parent) = path.parent() {
-        variables.insert(
-            "PARENT".to_string(),
-            Value::String(forward_slashes(&parent.display().to_string())),
-        );
-    }
-
-    // EXT is always present — empty for extensionless files — so a rule
-    // like `$EXT == "js"` evaluates to false on LICENSE instead of
-    // aborting the whole run with "Unknown variable: EXT"
-    let ext = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_string())
-        .unwrap_or_default();
-    variables.insert("EXT".to_string(), Value::String(ext));
-
-    let basename = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
-    variables.insert("BASENAME".to_string(), Value::String(basename));
-
-    let context = EvaluationContext {
-        variables,
+    let context = EvalContext {
+        vars: EvalVars::File {
+            name,
+            path: &extracted.path,
+            parent: extracted.parent.as_deref(),
+            ext: &extracted.ext,
+            basename: &extracted.basename,
+        },
         path,
+        is_dir: Some(is_dir),
+        root_dir: Some(root_dir),
         custom_matchers,
         item_context: None,
-        fs_cache: Some(caches.fs),
-        regex_cache: Some(caches.regex),
+        fs_cache: Some(&caches.fs),
+        dir_cache: Some(&caches.dirs),
+        regex_cache: Some(&caches.regex),
+        glob_cache: Some(&caches.globs),
     };
 
-    // Get rule to apply
-    let rule_key = if is_dir {
-        ".dir".to_string()
-    } else {
-        // Get file extension pattern
-        let mut extension = String::new();
-        if let Some(ext) = path.extension() {
-            extension = format!(".{}", ext.to_string_lossy());
-        }
+    let value = evaluate_impl(rule_expr, &context)
+        .with_context(|| format!("Error evaluating rule '{rule_key}' on '{}'", path.display()))?;
 
-        // Check for extensions with patterns like .d.ts or .stories.tsx.
-        // The longest matching suffix wins so `.test.tsx` beats `.tsx`;
-        // picking by map iteration order would be nondeterministic.
-        let path_str = path.to_string_lossy();
-        if let Some(key) = rules
-            .keys()
-            .filter(|key| key.starts_with('.') && path_str.ends_with(**key))
-            .max_by_key(|key| key.len())
-        {
-            extension = (*key).to_string();
-        }
-
-        // If no specific extension rule found, fallback to .*
-        if !rules.contains_key(extension.as_str()) {
-            extension = ".*".to_string();
-        }
-
-        extension
-    };
-
-    if let Some(entry) = rules.get(rule_key.as_str()) {
-        let rule_str = &entry.rule;
-
-        // Parse the rule once per distinct rule string
-        if !caches.rules.contains_key(rule_str) {
-            let expr = parse_expression(rule_str)
-                .with_context(|| format!("Failed to parse rule: {rule_str}"))?;
-            caches.rules.insert(rule_str.clone(), expr);
-        }
-        let rule_expr = &caches.rules[rule_str];
-
-        // Evaluate the rule
-        match evaluate(rule_expr, &context)? {
-            Value::Boolean(true) => Ok(LintResult::Success(path.to_path_buf())),
-            Value::Boolean(false) => {
-                // A configured message replaces the raw expression; the
-                // failing-conjunct breakdown is appended either way
-                let mut message = match &entry.message {
-                    Some(custom) => custom.clone(),
-                    None => format!("Does not match rule: {rule_str}"),
-                };
-                if let Some(failed) = explain_failure(rule_expr, &context) {
-                    // write! rather than push_str(&format!(..)): one
-                    // allocation instead of two, and newer clippy flags the
-                    // latter under pedantic
-                    let _ = write!(message, " (failed: {failed})");
-                }
-                Ok(LintResult::Failure {
-                    path: path.to_path_buf(),
-                    rule: rule_key,
-                    message,
-                })
+    match value {
+        Value::Boolean(true) => Ok(LintResult::Success(path.to_path_buf())),
+        Value::Boolean(false) => {
+            let mut message = match &entry.message {
+                Some(custom) => custom.clone(),
+                None => format!("Does not match rule: {rule_str}"),
+            };
+            if let Some(failed) = explain_failure(rule_expr, &context) {
+                let _ = write!(message, " (failed: {failed})");
             }
-            _ => Ok(LintResult::Failure {
+            Ok(LintResult::Failure {
                 path: path.to_path_buf(),
-                rule: rule_key,
-                message: format!("Rule did not evaluate to a boolean: {rule_str}"),
-            }),
+                rule: rule_key.to_string(),
+                message,
+            })
         }
-    } else {
-        // No rule found for this file/directory
-        Ok(LintResult::Success(path.to_path_buf()))
+        _ => Ok(LintResult::Failure {
+            path: path.to_path_buf(),
+            rule: rule_key.to_string(),
+            message: format!("Rule did not evaluate to a boolean: {rule_str}"),
+        }),
     }
 }
 
-/// When a rule is a chain of `&&` conjuncts, pinpoint the ones that failed
-/// so the user doesn't have to bisect a composed rule by hand. Returns None
-/// when the rule has no conjunction to decompose (the whole rule failed).
-fn explain_failure(rule_expr: &Expression, context: &EvaluationContext) -> Option<String> {
+/// When a rule is a chain of `&&` conjuncts (including when wrapped in a single
+/// named custom matcher), pinpoint the ones that failed so the user doesn't
+/// have to bisect a composed rule by hand.
+fn explain_failure(rule_expr: &Expression, context: &EvalContext) -> Option<String> {
     let mut conjuncts = Vec::new();
-    collect_conjuncts(rule_expr, &mut conjuncts);
+    // Unwrap a top-level custom matcher reference if it expands to a `&&` chain.
+    let effective = match rule_expr {
+        Expression::Reference(name) => context.custom_matchers.get(name).unwrap_or(rule_expr),
+        _ => rule_expr,
+    };
+    collect_conjuncts(effective, &mut conjuncts);
 
     if conjuncts.len() < 2 {
         return None;
@@ -373,7 +612,7 @@ fn explain_failure(rule_expr: &Expression, context: &EvaluationContext) -> Optio
 
     let failed: Vec<String> = conjuncts
         .iter()
-        .filter(|conjunct| !matches!(evaluate(conjunct, context), Ok(Value::Boolean(true))))
+        .filter(|conjunct| !matches!(evaluate_impl(conjunct, context), Ok(Value::Boolean(true))))
         .map(ToString::to_string)
         .collect();
 

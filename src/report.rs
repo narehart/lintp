@@ -6,7 +6,7 @@
 
 use anyhow::Result;
 use colored::Colorize;
-use lintp::lint::LintResult;
+use lintp::lint::{LintResult, PathExplanation};
 use lintp::util::forward_slashes;
 use serde::Serialize;
 use std::io::Write;
@@ -140,14 +140,115 @@ fn write_human<W: Write>(out: &mut W, listed: &[&LintResult], counts: &Summary) 
     }
 
     let summary = if counts.failed == 0 {
-        "All files and directories match the configured rules.".green()
+        format!(
+            "All files and directories match the configured rules ({} checked).",
+            counts.checked
+        )
+        .green()
     } else {
-        "Some files or directories do not match the configured rules.".red()
+        format!(
+            "Some files or directories do not match the configured rules ({} of {} failed).",
+            counts.failed, counts.checked
+        )
+        .red()
     };
 
     writeln!(out, "{summary}")?;
 
     Ok(())
+}
+
+#[derive(Serialize)]
+struct JsonExplanation<'a> {
+    path: String,
+    is_dir: bool,
+    ignored_by: Option<&'a str>,
+    matched_scope: Option<&'a str>,
+    rule_key: Option<&'a str>,
+    rule: Option<&'a str>,
+    variables: Vec<(&'static str, &'a str)>,
+    result: Option<JsonResult<'a>>,
+}
+
+/// Render a [`PathExplanation`] for `lintp --explain <PATH>` and return whether
+/// the path passed (or was ignored).
+///
+/// # Errors
+///
+/// Returns an error if `out` cannot be written to or if JSON serialization fails.
+pub fn write_explanation<W: Write>(
+    out: &mut W,
+    explanation: &PathExplanation,
+    format: Format,
+) -> Result<bool> {
+    let passed = !matches!(explanation.result, Some(LintResult::Failure { .. }));
+
+    match format {
+        Format::Json => {
+            let doc = JsonExplanation {
+                path: forward_slashes(&explanation.path.display().to_string()),
+                is_dir: explanation.is_dir,
+                ignored_by: explanation.ignored_by.as_deref(),
+                matched_scope: explanation.matched_scope.as_deref(),
+                rule_key: explanation.rule_key.as_deref(),
+                rule: explanation.rule_expr.as_deref(),
+                variables: explanation
+                    .variables
+                    .iter()
+                    .map(|(k, v)| (*k, v.as_str()))
+                    .collect(),
+                result: explanation.result.as_ref().map(JsonResult::from),
+            };
+            serde_json::to_writer_pretty(&mut *out, &doc)?;
+            writeln!(out)?;
+        }
+        Format::Human => {
+            let kind = if explanation.is_dir {
+                "directory"
+            } else {
+                "file"
+            };
+            writeln!(out, "Path: {} ({kind})", explanation.path.display())?;
+
+            if let Some(pattern) = &explanation.ignored_by {
+                writeln!(
+                    out,
+                    "Status: {} (matched ignore pattern '{pattern}')",
+                    "ignored".yellow()
+                )?;
+                return Ok(true);
+            }
+
+            let scope = explanation.matched_scope.as_deref().unwrap_or("<global>");
+            writeln!(out, "Scope: {scope}")?;
+
+            match (&explanation.rule_key, &explanation.rule_expr) {
+                (Some(key), Some(expr)) => {
+                    writeln!(out, "Rule key: {key}")?;
+                    writeln!(out, "Rule: {expr}")?;
+                }
+                _ => {
+                    writeln!(out, "Rule: <none>")?;
+                }
+            }
+
+            writeln!(out, "Variables:")?;
+            for (name, value) in &explanation.variables {
+                writeln!(out, "  ${name} = \"{value}\"")?;
+            }
+
+            match &explanation.result {
+                Some(LintResult::Success(_)) | None => {
+                    writeln!(out, "Outcome: {} pass", "✓".green())?;
+                }
+                Some(LintResult::Failure { message, .. }) => {
+                    writeln!(out, "Outcome: {} fail — {message}", "✗".red())?;
+                }
+            }
+        }
+    }
+
+    Ok(passed)
 }
 
 #[cfg(test)]
@@ -200,8 +301,63 @@ mod tests {
         assert!(success);
         assert_eq!(
             out,
-            "All files and directories match the configured rules.\n"
+            "All files and directories match the configured rules (1 checked).\n"
         );
+    }
+
+    #[test]
+    fn explanation_renders_human_and_json_for_pass_fail_and_ignored() {
+        use super::write_explanation;
+        use lintp::lint::PathExplanation;
+
+        colored::control::set_override(false);
+
+        let failing = PathExplanation {
+            path: PathBuf::from("./src/BadFile.js"),
+            is_dir: false,
+            ignored_by: None,
+            matched_scope: Some("src/*".to_string()),
+            rule_key: Some(".js".to_string()),
+            rule_expr: Some("kebab-case".to_string()),
+            variables: vec![("NAME", "BadFile.js".to_string())],
+            result: Some(LintResult::Failure {
+                path: PathBuf::from("./src/BadFile.js"),
+                rule: ".js".to_string(),
+                message: "Does not match rule: kebab-case".to_string(),
+            }),
+        };
+
+        let mut human_out = Vec::new();
+        let ok = write_explanation(&mut human_out, &failing, Format::Human).unwrap();
+        assert!(!ok);
+        let human = String::from_utf8(human_out).unwrap();
+        assert!(human.contains("Scope: src/*"), "got: {human}");
+        assert!(human.contains("Rule key: .js"), "got: {human}");
+        assert!(human.contains("$NAME = \"BadFile.js\""), "got: {human}");
+        assert!(human.contains("fail"), "got: {human}");
+
+        let mut json_out = Vec::new();
+        let ok = write_explanation(&mut json_out, &failing, Format::Json).unwrap();
+        assert!(!ok);
+        let parsed: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+        assert_eq!(parsed["matched_scope"], "src/*");
+        assert_eq!(parsed["rule_key"], ".js");
+        assert_eq!(parsed["result"]["status"], "failure");
+
+        let ignored = PathExplanation {
+            path: PathBuf::from("./node_modules/foo.js"),
+            is_dir: false,
+            ignored_by: Some("node_modules".to_string()),
+            matched_scope: None,
+            rule_key: None,
+            rule_expr: None,
+            variables: vec![],
+            result: None,
+        };
+        let mut ign_out = Vec::new();
+        let ok = write_explanation(&mut ign_out, &ignored, Format::Human).unwrap();
+        assert!(ok);
+        assert!(String::from_utf8(ign_out).unwrap().contains("ignored"));
     }
 
     #[test]

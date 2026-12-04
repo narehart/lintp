@@ -47,23 +47,14 @@ Clippy runs at the `pedantic` tier and the library denies `missing_docs`: a
 new public item needs a doc comment, because the crate renders on docs.rs.
 
 CI runs [similarity](https://github.com/mizchi/similarity) over both halves of
-the repo to catch copy-pasted logic, and both checks fail the build.
-
-`similarity-ts` runs at its default threshold and the TypeScript sources are
-clean at it. For Rust, `scripts/check-similarity.sh` runs `similarity-rs` at
-the same default sensitivity and compares every reported pair against
-`scripts/similarity-baseline.txt`; anything not listed there fails. Raising the
-threshold instead would not work — two functions differing only in
-prefix/suffix score 91.78%, so a gate set above the known pairs would miss real
-copy-paste.
-
-The baseline is a list to shrink. Add to it only when two functions genuinely
-share a shape rather than an implementation (caller and callee, or two
-dispatchers), and write down why. Run it locally with:
+the repo to catch copy-pasted logic, and both checks fail the build. Both
+halves are clean at the tools' default thresholds with no baseline or
+exclusions, so any new duplicate logic fails CI. Run them locally with:
 
 ```bash
 cargo install similarity-rs similarity-ts --locked
-./scripts/check-similarity.sh
+similarity-ts --min-lines 5 --fail-on-duplicates src scripts
+similarity-rs --min-lines 5 --fail-on-duplicates src
 ```
 
 The pre-push hook runs lint, type check, format check and coverage. Wireit

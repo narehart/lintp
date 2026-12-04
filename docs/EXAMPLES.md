@@ -522,12 +522,9 @@ lintp:
     - coverage
 ```
 
-> **Warning:** `find(".", ...)` resolves `"."` against the process's current
-> working directory, not the `[DIR]` argument passed to lintp. If you run
-> `lintp /path/to/project` from somewhere else, `has-test` above will search
-> the wrong tree and every source file will fail its test-coverage check.
-> Run lintp from the project root (or `cd` into it first) whenever a rule
-> uses `find(".", ...)`.
+> **Note:** Relative paths in `find(".", ...)` resolve against the `[DIR]`
+> being linted, so running `lintp /path/to/project` searches `/path/to/project`
+> rather than your current working directory.
 
 ### Security Validation
 

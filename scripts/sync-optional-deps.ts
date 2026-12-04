@@ -12,16 +12,9 @@
 
 import fs from "fs";
 import path from "path";
+import { getPlatformPackageNames } from "./prepare-platform-package";
 
-const PLATFORM_PACKAGES = [
-  "lintp-darwin-arm64",
-  "lintp-darwin-x64",
-  "lintp-linux-arm64",
-  "lintp-linux-arm64-musl",
-  "lintp-linux-x64",
-  "lintp-linux-x64-musl",
-  "lintp-win32-x64",
-];
+const PLATFORM_PACKAGES = getPlatformPackageNames();
 
 /**
  * `rootDir` defaults to the repo root and exists so tests can drive this

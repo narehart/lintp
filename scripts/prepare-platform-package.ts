@@ -143,6 +143,13 @@ export function getKnownTargets(): string[] {
   return Object.keys(TARGETS);
 }
 
+/** Platform npm package names derived from TARGETS (single source of truth). */
+export function getPlatformPackageNames(): string[] {
+  return Object.values(TARGETS)
+    .map((info) => info.packageName)
+    .sort();
+}
+
 /* v8 ignore start -- CLI entry point: runs on every real invocation,
    but `require.main === module` is never true under the test runner. */
 if (require.main === module) {

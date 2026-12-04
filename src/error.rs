@@ -43,7 +43,7 @@ pub enum Error {
         path: PathBuf,
         /// The underlying YAML error, including line and column.
         #[source]
-        source: serde_yaml::Error,
+        source: serde_norway::Error,
     },
 
     /// An `ignore:` pattern or a path-rule scope glob failed to compile.

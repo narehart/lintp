@@ -216,10 +216,13 @@ The built-in functions (full documentation with examples in the [DSL Reference](
 
 ```text title="shell — usage"
 lintp                          # lint cwd with ./lintp.yml
-lintp /path/to/project         # lint a specific directory
+lintp /path/to/project         # lint a specific directory (auto-discovers its lintp.yml)
+lintp src/Button.tsx           # lint a single file
 lintp --config custom.yml      # custom config file
 lintp --verbose                # also list every file that passed
 lintp --format json            # machine-readable output
+lintp --check-config           # validate lintp.yml without walking the filesystem
+lintp --explain src/Button.tsx # inspect scope, rule, variables, and outcome for one path
 ```
 
 Exit code `0` when everything passes, `1` on any violation or configuration error — a one-line CI gate.

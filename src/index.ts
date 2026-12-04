@@ -232,11 +232,13 @@ export async function ensureBinary(): Promise<string> {
   const version = getPackageVersion();
   const downloadUrl = `https://github.com/narehart/lintp/releases/download/v${version}/${getAssetName()}`;
 
-  console.log(`Downloading lintp binary for ${getPlatformTarget()}...`);
+  // Status messages go to stderr so `--format json` stdout stays parseable
+  // even on a first-run fallback download.
+  console.error(`Downloading lintp binary for ${getPlatformTarget()}...`);
 
   try {
     await downloadBinary(downloadUrl, binaryPath);
-    console.log(`Binary downloaded successfully to ${binaryPath}`);
+    console.error(`Binary downloaded successfully to ${binaryPath}`);
     return binaryPath;
   } catch (error) {
     console.error(`Failed to download binary: ${error}`);
