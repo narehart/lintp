@@ -18,6 +18,8 @@ pub enum Format {
     Human,
     /// A single JSON object, for CI annotations and editor integrations
     Json,
+    /// GitHub Actions workflow commands (`::error file=...::...`) for PR diffs
+    Github,
 }
 
 /// The whole run, whatever `--verbose` chose to list.
@@ -115,9 +117,34 @@ pub fn write_report<W: Write>(
             serde_json::to_writer_pretty(&mut *out, &report)?;
             writeln!(out)?;
         }
+        Format::Github => write_github(out, results)?,
     }
 
     Ok(failed == 0)
+}
+
+fn escape_github_value(s: &str) -> String {
+    s.replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A")
+}
+
+fn write_github<W: Write>(out: &mut W, results: &[LintResult]) -> Result<()> {
+    for result in results {
+        if let LintResult::Failure {
+            path,
+            rule,
+            message,
+        } = result
+        {
+            let raw = forward_slashes(&path.display().to_string());
+            let file = raw.strip_prefix("./").unwrap_or(&raw);
+            let title = escape_github_value(&format!("lintp ({rule})"));
+            let body = escape_github_value(message);
+            writeln!(out, "::error file={file},title={title}::{body}")?;
+        }
+    }
+    Ok(())
 }
 
 fn write_human<W: Write>(out: &mut W, listed: &[&LintResult], counts: &Summary) -> Result<()> {
@@ -128,14 +155,24 @@ fn write_human<W: Write>(out: &mut W, listed: &[&LintResult], counts: &Summary) 
                 path,
                 rule,
                 message,
-            } => writeln!(
-                out,
-                "{} {} - {} - {}",
-                "✗".red(),
-                path.display(),
-                rule,
-                message
-            )?,
+            } => {
+                let path_str = path.display().to_string();
+                let (main_msg, failed_suffix) = match message.rsplit_once(" (failed: ") {
+                    Some((head, tail)) => (head, Some(format!(" (failed: {tail}"))),
+                    None => (message.as_str(), None),
+                };
+                write!(
+                    out,
+                    "{} {} - {} - {main_msg}",
+                    "✗".red(),
+                    path_str.cyan(),
+                    rule.dimmed(),
+                )?;
+                if let Some(suffix) = failed_suffix {
+                    write!(out, "{}", suffix.dimmed())?;
+                }
+                writeln!(out)?;
+            }
         }
     }
 
@@ -202,7 +239,7 @@ pub fn write_explanation<W: Write>(
             serde_json::to_writer_pretty(&mut *out, &doc)?;
             writeln!(out)?;
         }
-        Format::Human => {
+        Format::Human | Format::Github => {
             let kind = if explanation.is_dir {
                 "directory"
             } else {
@@ -412,5 +449,28 @@ mod tests {
         assert!(success);
         assert_eq!(parsed["summary"]["failed"], 0);
         assert!(parsed["results"].as_array().expect("an array").is_empty());
+    }
+
+    #[test]
+    fn github_format_emits_workflow_commands_and_escapes_special_chars() {
+        let results = vec![
+            LintResult::Success(PathBuf::from("./src/good-file.js")),
+            LintResult::Failure {
+                path: PathBuf::from("./src/badFile.js"),
+                rule: ".js".to_string(),
+                message: "100% bad\nnext line".to_string(),
+            },
+        ];
+        let (out, success) = render(Format::Github, false, &results);
+        assert!(!success);
+        assert_eq!(
+            out,
+            "::error file=src/badFile.js,title=lintp (.js)::100%25 bad%0Anext line\n"
+        );
+
+        let clean = vec![LintResult::Success(PathBuf::from("./src/good-file.js"))];
+        let (clean_out, clean_ok) = render(Format::Github, false, &clean);
+        assert!(clean_ok);
+        assert!(clean_out.is_empty());
     }
 }
