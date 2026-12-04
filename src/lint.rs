@@ -264,7 +264,7 @@ fn run_lint_internal(
         if std::fs::metadata(target).is_ok_and(|meta| meta.is_file()) {
             let name = path_file_name(target)?;
             let rel_path = compute_rel_path(root, target);
-            if ignored_by_ancestors(&rel_path, &compiled.ignore).is_some() {
+            if first_matching_ignore(&rel_path, &compiled.ignore, true).is_some() {
                 continue;
             }
             if verbose {
@@ -298,7 +298,7 @@ fn run_lint_internal(
             .into_iter()
             .filter_entry(|e| {
                 let rel = compute_rel_path(walk_anchor, e.path());
-                first_matching_ignore(&rel, &compiled.ignore).is_none()
+                first_matching_ignore(&rel, &compiled.ignore, false).is_none()
             })
         {
             let entry = match entry {
@@ -364,7 +364,7 @@ pub fn explain_path(
     let is_dir = target.is_dir();
 
     let ignored_by =
-        ignored_by_ancestors(&rel_path, &compiled.ignore).map(|p| p.as_str().to_string());
+        first_matching_ignore(&rel_path, &compiled.ignore, true).map(|p| p.as_str().to_string());
 
     let extracted = ExtractedVars::from_path(target);
     let variables = vec![
@@ -472,17 +472,8 @@ fn path_file_name(path: &Path) -> std::result::Result<Cow<'_, str>, crate::Error
         })
 }
 
-fn ignored_by_ancestors<'a>(
-    rel_path: &Path,
-    ignore_rules: &'a [IgnoreRule],
-) -> Option<&'a Pattern> {
-    rel_path
-        .ancestors()
-        .filter(|p| !p.as_os_str().is_empty())
-        .find_map(|prefix| first_matching_ignore(prefix, ignore_rules))
-}
-
-/// Returns the first ignore pattern matching `rel_path`.
+/// Returns the first ignore pattern matching `rel_path` (or any non-empty
+/// ancestor prefix when `check_ancestors` is true).
 ///
 /// Unanchored patterns without a `/` (like `node_modules` or `.DS_Store`) match
 /// against the entry's filename anywhere in the tree as well as at the root;
@@ -490,17 +481,27 @@ fn ignored_by_ancestors<'a>(
 fn first_matching_ignore<'a>(
     rel_path: &Path,
     ignore_rules: &'a [IgnoreRule],
+    check_ancestors: bool,
 ) -> Option<&'a Pattern> {
-    let file_name = rel_path.file_name().map(|n| n.to_string_lossy());
-    for rule in ignore_rules {
-        if rule.pattern.matches_path(rel_path) {
-            return Some(&rule.pattern);
-        }
-        if !rule.anchored {
-            if let Some(ref name) = file_name {
-                if rule.pattern.matches(name) {
-                    return Some(&rule.pattern);
-                }
+    let candidates: Vec<&Path> = if check_ancestors {
+        rel_path
+            .ancestors()
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect()
+    } else {
+        vec![rel_path]
+    };
+
+    for candidate in candidates {
+        let file_name = candidate.file_name().map(|n| n.to_string_lossy());
+        for rule in ignore_rules {
+            if rule.pattern.matches_path(candidate)
+                || (!rule.anchored
+                    && file_name
+                        .as_deref()
+                        .is_some_and(|name| rule.pattern.matches(name)))
+            {
+                return Some(&rule.pattern);
             }
         }
     }

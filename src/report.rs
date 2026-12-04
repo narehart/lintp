@@ -156,22 +156,19 @@ fn write_human<W: Write>(out: &mut W, listed: &[&LintResult], counts: &Summary) 
                 rule,
                 message,
             } => {
-                let path_str = path.display().to_string();
-                let (main_msg, failed_suffix) = match message.rsplit_once(" (failed: ") {
-                    Some((head, tail)) => (head, Some(format!(" (failed: {tail}"))),
-                    None => (message.as_str(), None),
+                let formatted_msg = match message.rsplit_once(" (failed: ") {
+                    Some((head, tail)) => {
+                        format!("{head}{}", format!(" (failed: {tail}").dimmed())
+                    }
+                    None => message.clone(),
                 };
-                write!(
+                writeln!(
                     out,
-                    "{} {} - {} - {main_msg}",
+                    "{} {} - {} - {formatted_msg}",
                     "✗".red(),
-                    path_str.cyan(),
+                    path.display().to_string().cyan(),
                     rule.dimmed(),
                 )?;
-                if let Some(suffix) = failed_suffix {
-                    write!(out, "{}", suffix.dimmed())?;
-                }
-                writeln!(out)?;
             }
         }
     }
@@ -189,9 +186,7 @@ fn write_human<W: Write>(out: &mut W, listed: &[&LintResult], counts: &Summary) 
         )
         .red()
     };
-
     writeln!(out, "{summary}")?;
-
     Ok(())
 }
 
@@ -207,6 +202,25 @@ struct JsonExplanation<'a> {
     result: Option<JsonResult<'a>>,
 }
 
+impl<'a> From<&'a PathExplanation> for JsonExplanation<'a> {
+    fn from(exp: &'a PathExplanation) -> Self {
+        Self {
+            path: forward_slashes(&exp.path.display().to_string()),
+            is_dir: exp.is_dir,
+            ignored_by: exp.ignored_by.as_deref(),
+            matched_scope: exp.matched_scope.as_deref(),
+            rule_key: exp.rule_key.as_deref(),
+            rule: exp.rule_expr.as_deref(),
+            variables: exp
+                .variables
+                .iter()
+                .map(|(k, v)| (*k, v.as_str()))
+                .collect(),
+            result: exp.result.as_ref().map(JsonResult::from),
+        }
+    }
+}
+
 /// Render a [`PathExplanation`] for `lintp --explain <PATH>` and return whether
 /// the path passed (or was ignored).
 ///
@@ -220,68 +234,48 @@ pub fn write_explanation<W: Write>(
 ) -> Result<bool> {
     let passed = !matches!(explanation.result, Some(LintResult::Failure { .. }));
 
-    match format {
-        Format::Json => {
-            let doc = JsonExplanation {
-                path: forward_slashes(&explanation.path.display().to_string()),
-                is_dir: explanation.is_dir,
-                ignored_by: explanation.ignored_by.as_deref(),
-                matched_scope: explanation.matched_scope.as_deref(),
-                rule_key: explanation.rule_key.as_deref(),
-                rule: explanation.rule_expr.as_deref(),
-                variables: explanation
-                    .variables
-                    .iter()
-                    .map(|(k, v)| (*k, v.as_str()))
-                    .collect(),
-                result: explanation.result.as_ref().map(JsonResult::from),
-            };
-            serde_json::to_writer_pretty(&mut *out, &doc)?;
-            writeln!(out)?;
-        }
-        Format::Human | Format::Github => {
-            let kind = if explanation.is_dir {
-                "directory"
-            } else {
-                "file"
-            };
-            writeln!(out, "Path: {} ({kind})", explanation.path.display())?;
+    if format == Format::Json {
+        serde_json::to_writer_pretty(&mut *out, &JsonExplanation::from(explanation))?;
+        writeln!(out)?;
+        return Ok(passed);
+    }
 
-            if let Some(pattern) = &explanation.ignored_by {
-                writeln!(
-                    out,
-                    "Status: {} (matched ignore pattern '{pattern}')",
-                    "ignored".yellow()
-                )?;
-                return Ok(true);
-            }
+    let kind = if explanation.is_dir {
+        "directory"
+    } else {
+        "file"
+    };
+    writeln!(out, "Path: {} ({kind})", explanation.path.display())?;
 
-            let scope = explanation.matched_scope.as_deref().unwrap_or("<global>");
-            writeln!(out, "Scope: {scope}")?;
+    if let Some(pattern) = &explanation.ignored_by {
+        writeln!(
+            out,
+            "Status: {} (matched ignore pattern '{pattern}')",
+            "ignored".yellow()
+        )?;
+        return Ok(true);
+    }
 
-            match (&explanation.rule_key, &explanation.rule_expr) {
-                (Some(key), Some(expr)) => {
-                    writeln!(out, "Rule key: {key}")?;
-                    writeln!(out, "Rule: {expr}")?;
-                }
-                _ => {
-                    writeln!(out, "Rule: <none>")?;
-                }
-            }
+    writeln!(
+        out,
+        "Scope: {}",
+        explanation.matched_scope.as_deref().unwrap_or("<global>")
+    )?;
+    if let (Some(key), Some(expr)) = (&explanation.rule_key, &explanation.rule_expr) {
+        writeln!(out, "Rule key: {key}\nRule: {expr}")?;
+    } else {
+        writeln!(out, "Rule: <none>")?;
+    }
 
-            writeln!(out, "Variables:")?;
-            for (name, value) in &explanation.variables {
-                writeln!(out, "  ${name} = \"{value}\"")?;
-            }
+    writeln!(out, "Variables:")?;
+    for (name, value) in &explanation.variables {
+        writeln!(out, "  ${name} = \"{value}\"")?;
+    }
 
-            match &explanation.result {
-                Some(LintResult::Success(_)) | None => {
-                    writeln!(out, "Outcome: {} pass", "✓".green())?;
-                }
-                Some(LintResult::Failure { message, .. }) => {
-                    writeln!(out, "Outcome: {} fail — {message}", "✗".red())?;
-                }
-            }
+    match &explanation.result {
+        Some(LintResult::Success(_)) | None => writeln!(out, "Outcome: {} pass", "✓".green())?,
+        Some(LintResult::Failure { message, .. }) => {
+            writeln!(out, "Outcome: {} fail — {message}", "✗".red())?;
         }
     }
 
