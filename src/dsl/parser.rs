@@ -161,11 +161,49 @@ fn parse_expression_pair(pair: pest::iterators::Pair<Rule>) -> Result<Expression
             let is_double_quoted = s.starts_with('"');
             let content = &s[1..s.len() - 1]; // Remove quotes
 
-            if is_double_quoted && content.contains("${") {
-                parse_interpolated_string(content)
-            } else {
-                Ok(Expression::StringLiteral(unescape_string(content)))
+            if !is_double_quoted || !content.contains("${") {
+                return Ok(Expression::StringLiteral(unescape_string(content)));
             }
+
+            let mut template_parts = Vec::new();
+            let mut current_pos = 0;
+
+            while current_pos < content.len() {
+                if let Some(rel_start) = content[current_pos..].find("${") {
+                    let abs_start = current_pos + rel_start;
+
+                    if rel_start > 0 {
+                        template_parts.push(StringTemplatePart::Literal(unescape_string(
+                            &content[current_pos..abs_start],
+                        )));
+                    }
+
+                    let expr_start = abs_start + 2;
+                    let Some(close_pos) = find_template_close(content, expr_start) else {
+                        return Err(anyhow::anyhow!(
+                            "Unterminated \"${{\" in string template: {content}"
+                        ));
+                    };
+
+                    let expr_content = &content[expr_start..close_pos];
+                    // Parse with top_level (enforcing EOI) so trailing garbage
+                    // inside `${...}` is rejected instead of silently ignored.
+                    let inner_expr = parse_expression_impl(expr_content)
+                        .map_err(|e| anyhow::anyhow!("Failed to parse template expression: {e}"))?;
+                    template_parts.push(StringTemplatePart::Expression(Box::new(inner_expr)));
+
+                    current_pos = close_pos + 1;
+                } else {
+                    let remaining = &content[current_pos..];
+                    if !remaining.is_empty() {
+                        template_parts
+                            .push(StringTemplatePart::Literal(unescape_string(remaining)));
+                    }
+                    break;
+                }
+            }
+
+            Ok(Expression::StringTemplate(template_parts))
         }
 
         Rule::integer_literal => {
@@ -348,48 +386,6 @@ fn find_template_close(content: &str, start_after_open: usize) -> Option<usize> 
     }
 
     None
-}
-
-/// Parse a double-quoted string containing one or more `${...}` interpolations.
-fn parse_interpolated_string(content: &str) -> Result<Expression> {
-    let mut template_parts = Vec::new();
-    let mut current_pos = 0;
-
-    while current_pos < content.len() {
-        if let Some(rel_start) = content[current_pos..].find("${") {
-            let abs_start = current_pos + rel_start;
-
-            if rel_start > 0 {
-                template_parts.push(StringTemplatePart::Literal(unescape_string(
-                    &content[current_pos..abs_start],
-                )));
-            }
-
-            let expr_start = abs_start + 2;
-            let Some(close_pos) = find_template_close(content, expr_start) else {
-                return Err(anyhow::anyhow!(
-                    "Unterminated \"${{\" in string template: {content}"
-                ));
-            };
-
-            let expr_content = &content[expr_start..close_pos];
-            // Parse with top_level (enforcing EOI) so trailing garbage inside
-            // `${...}` is rejected instead of silently ignored.
-            let inner_expr = parse_expression_impl(expr_content)
-                .map_err(|e| anyhow::anyhow!("Failed to parse template expression: {e}"))?;
-            template_parts.push(StringTemplatePart::Expression(Box::new(inner_expr)));
-
-            current_pos = close_pos + 1;
-        } else {
-            let remaining = &content[current_pos..];
-            if !remaining.is_empty() {
-                template_parts.push(StringTemplatePart::Literal(unescape_string(remaining)));
-            }
-            break;
-        }
-    }
-
-    Ok(Expression::StringTemplate(template_parts))
 }
 
 /// Parse a binary expression (AND/OR)

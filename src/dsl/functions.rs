@@ -203,35 +203,6 @@ fn resolve_fs_match(base: &Path, pattern: &str, context: &EvalContext) -> Result
     Ok(FsMatch::MultiGlob(glob_paths(&glob_pattern, context)?))
 }
 
-fn match_entry_names(base: &Path, pattern: &str, context: &EvalContext) -> Result<Vec<Value>> {
-    match resolve_fs_match(base, pattern, context)? {
-        FsMatch::ExactFound(name) => Ok(vec![Value::String(name)]),
-        FsMatch::ExactMissing => Ok(Vec::new()),
-        FsMatch::SingleGlob { entries, pattern } => Ok(entries
-            .iter()
-            .filter(|name| pattern.matches(name))
-            .map(|name| Value::String(name.clone()))
-            .collect()),
-        FsMatch::MultiGlob(paths) => Ok(paths
-            .iter()
-            .filter_map(|path| path.file_name())
-            .filter_map(|name| name.to_str())
-            .map(|name| Value::String(name.to_string()))
-            .collect()),
-    }
-}
-
-fn count_matching_entries(base: &Path, pattern: &str, context: &EvalContext) -> Result<usize> {
-    match resolve_fs_match(base, pattern, context)? {
-        FsMatch::ExactFound(_) => Ok(1),
-        FsMatch::ExactMissing => Ok(0),
-        FsMatch::SingleGlob { entries, pattern } => {
-            Ok(entries.iter().filter(|name| pattern.matches(name)).count())
-        }
-        FsMatch::MultiGlob(paths) => Ok(paths.len()),
-    }
-}
-
 /// Flatten an internal anyhow error into the crate's public error type, which
 /// is all the two public entry points do beyond delegating.
 fn into_dsl_error(result: Result<Value>) -> std::result::Result<Value, crate::Error> {
@@ -408,7 +379,22 @@ pub(crate) fn call_function_impl(
                 }
             };
 
-            Ok(Value::List(match_entry_names(&base, pattern, context)?))
+            let values = match resolve_fs_match(&base, pattern, context)? {
+                FsMatch::ExactFound(name) => vec![Value::String(name)],
+                FsMatch::ExactMissing => Vec::new(),
+                FsMatch::SingleGlob { entries, pattern } => entries
+                    .iter()
+                    .filter(|name| pattern.matches(name))
+                    .map(|name| Value::String(name.clone()))
+                    .collect(),
+                FsMatch::MultiGlob(paths) => paths
+                    .iter()
+                    .filter_map(|path| path.file_name())
+                    .filter_map(|name| name.to_str())
+                    .map(|name| Value::String(name.to_string()))
+                    .collect(),
+            };
+            Ok(Value::List(values))
         }
         "any" | "all" | "map" | "filter" => string_lambda_function(name, args, context),
         "count" => count_function(args),
@@ -451,7 +437,14 @@ fn exists_function(args: &[Value], context: &EvalContext) -> Result<Value> {
         context.path.parent().unwrap_or(Path::new("."))
     };
 
-    let count = count_matching_entries(parent, pattern, context)?;
+    let count = match resolve_fs_match(parent, pattern, context)? {
+        FsMatch::ExactFound(_) => 1,
+        FsMatch::ExactMissing => 0,
+        FsMatch::SingleGlob { entries, pattern } => {
+            entries.iter().filter(|name| pattern.matches(name)).count()
+        }
+        FsMatch::MultiGlob(paths) => paths.len(),
+    };
 
     // Check if count is within range
     Ok(Value::Boolean(count >= min && count <= max))
