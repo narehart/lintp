@@ -318,6 +318,7 @@ ${docs}
 
 ## Optional
 
+- [JSON Schema](${SITE_URL}/lintp.schema.json): JSON Schema for lintp.yml validation and editor autocomplete
 - [Docs site](${SITE_URL}/): the same pages above, rendered
 - [Repository](${REPO_URL}): source, issues, and contribution guidelines
 `;

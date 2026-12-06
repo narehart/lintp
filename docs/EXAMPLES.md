@@ -2,6 +2,8 @@
 
 This document provides practical, real-world examples of lintp configurations for different project types and scenarios.
 
+> **Tip:** Common case styles (`kebab-case`, `snake-case`/`snake_case`, `camel-case`/`camelCase`, `pascal-case`/`PascalCase`, `screaming-snake-case`/`SCREAMING_SNAKE_CASE`) are built in and don't need to be listed under `custom-matchers:` unless you want to override them. You can also run `lintp --init` to scaffold a starter config for your project.
+
 ## Table of Contents <!-- site:skip -->
 
 - [Basic Examples](#basic-examples)
@@ -522,8 +524,8 @@ lintp:
     - coverage
 ```
 
-> **Note:** Relative paths in `find(".", ...)` resolve against the `[DIR]`
-> being linted, so running `lintp /path/to/project` searches `/path/to/project`
+> **Note:** Relative paths in `find(".", ...)` resolve against the linted project root,
+> so running `lintp /path/to/project` searches `/path/to/project`
 > rather than your current working directory.
 
 ### Security Validation
