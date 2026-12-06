@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.11.0 (2026-12-06)
+
+## What's Changed
+* feat: optimize lint engine, harden DSL validation, and improve CLI DX by @narehart in https://github.com/narehart/lintp/pull/122
+* feat: improve CLI DX, config diagnostics, and editor support by @narehart in https://github.com/narehart/lintp/pull/124
+
+
+**Full Changelog**: https://github.com/narehart/lintp/compare/v0.10.0...v0.11.0
+
 ## 0.10.0 (2026-08-26)
 
 ## What's Changed
