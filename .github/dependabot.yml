@@ -37,6 +37,10 @@ updates:
       prefix: "chore"
       include: scope
     groups:
+      vitest:
+        patterns:
+          - "vitest"
+          - "@vitest/*"
       npm-minor-and-patch:
         update-types:
           - minor
