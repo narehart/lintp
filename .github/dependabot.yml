@@ -18,6 +18,15 @@ updates:
         update-types:
           - minor
           - patch
+    ignore:
+      # pest 2.9.6+ requires Rust 1.88 (above declared MSRV 1.85).
+      - dependency-name: "pest"
+        versions: [">= 2.9.6"]
+      - dependency-name: "pest_derive"
+        versions: [">= 2.9.6"]
+      # clap 4.6.8+ requires Rust > 1.86 (above declared MSRV 1.85).
+      - dependency-name: "clap"
+        versions: [">= 4.6.8"]
 
   - package-ecosystem: npm
     directory: "/"
@@ -32,6 +41,10 @@ updates:
         update-types:
           - minor
           - patch
+    ignore:
+      # typescript-eslint 8.x peerDependencies require typescript < 6.1.0.
+      - dependency-name: "typescript"
+        versions: [">= 7.0.0"]
 
   # Actions are pinned to commit SHAs throughout the workflows, which means
   # nothing updates them without this.
