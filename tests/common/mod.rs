@@ -173,6 +173,7 @@ pub fn create_test_config() -> Config {
             custom_matchers,
             config: rule_config,
             ignore,
+            respect_gitignore: false,
         },
     }
 }

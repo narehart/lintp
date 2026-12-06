@@ -460,3 +460,133 @@ fn test_single_file_cli_target() -> Result<()> {
     assert!(String::from_utf8_lossy(&output.stdout).contains("INVALID-CASE.js"));
     Ok(())
 }
+
+/// Multi-file CLI targets (e.g. from `lint-staged`) evaluate every given file
+/// while preserving path-scoped rules (`src/components/*`).
+#[test]
+fn test_multiple_file_args_preserve_path_scopes() -> Result<()> {
+    let test_project = create_test_project_with_errors()?;
+    let binary_path = PathBuf::from(env!("CARGO_BIN_EXE_lintp"));
+
+    let output = Command::new(&binary_path)
+        .current_dir(&test_project.root_path)
+        .args(["src/index.js", "src/components/select.js"])
+        .output()?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "stdout: {stdout}");
+    assert!(
+        stdout.contains("select.js"),
+        "src/components/* scope must apply to select.js, got: {stdout}"
+    );
+    assert!(stdout.contains("1 of 2 failed"), "got: {stdout}");
+
+    Ok(())
+}
+
+/// `lintp.yaml` is auto-discovered alongside `lintp.yml`.
+#[test]
+fn test_auto_discovers_lintp_yaml() -> Result<()> {
+    let test_project = create_test_project()?;
+    let binary_path = PathBuf::from(env!("CARGO_BIN_EXE_lintp"));
+    std::fs::rename(
+        test_project.root_path.join("lintp.yml"),
+        test_project.root_path.join("lintp.yaml"),
+    )?;
+
+    let output = Command::new(&binary_path)
+        .current_dir(&test_project.root_path)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "expected lintp.yaml to be discovered, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+/// `--init` generates a valid starter `lintp.yml` and refuses to overwrite an existing one.
+#[test]
+fn test_init_generates_valid_config_and_refuses_overwrite() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    std::fs::write(temp.path().join("Cargo.toml"), "[package]\nname = \"x\"\n")?;
+    std::fs::write(temp.path().join(".gitignore"), "target/\n")?;
+    let binary_path = PathBuf::from(env!("CARGO_BIN_EXE_lintp"));
+
+    let init = Command::new(&binary_path)
+        .current_dir(temp.path())
+        .arg("--init")
+        .output()?;
+    assert!(
+        init.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    assert!(temp.path().join("lintp.yml").is_file());
+
+    // Generated config must pass --check-config cleanly.
+    let check = Command::new(&binary_path)
+        .current_dir(temp.path())
+        .arg("--check-config")
+        .output()?;
+    assert!(
+        check.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    // Running --init again must refuse to overwrite.
+    let second = Command::new(&binary_path)
+        .current_dir(temp.path())
+        .arg("--init")
+        .output()?;
+    assert_eq!(second.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&second.stderr).contains("already exists"));
+
+    Ok(())
+}
+
+/// `--format github`, `--quiet`, `--color`, and `--check-config` warnings work end-to-end.
+#[test]
+fn test_github_format_quiet_color_and_check_config_warnings() -> Result<()> {
+    let test_project = create_test_project_with_errors()?;
+    let binary_path = PathBuf::from(env!("CARGO_BIN_EXE_lintp"));
+
+    let gh = Command::new(&binary_path)
+        .current_dir(&test_project.root_path)
+        .args(["--format", "github"])
+        .output()?;
+    assert_eq!(gh.status.code(), Some(1));
+    let gh_out = String::from_utf8_lossy(&gh.stdout);
+    assert!(
+        gh_out.contains("::error file=src/INVALID-CASE.js,title=lintp (.js)::"),
+        "got: {gh_out}"
+    );
+
+    let quiet = Command::new(&binary_path)
+        .current_dir(&test_project.root_path)
+        .args(["--quiet", "--color", "never"])
+        .output()?;
+    assert_eq!(quiet.status.code(), Some(1));
+    assert!(
+        quiet.stdout.is_empty(),
+        "expected empty stdout with --quiet"
+    );
+
+    // Unused matcher triggers warning in --check-config JSON output.
+    let warn_cfg = test_project.root_path.join("warn.yml");
+    std::fs::write(
+        &warn_cfg,
+        "lintp:\n  custom-matchers:\n    unused-one: \"true\"\n  config:\n    .js: \"true\"\n",
+    )?;
+    let check = Command::new(&binary_path)
+        .current_dir(&test_project.root_path)
+        .args(["--check-config", "-c", "warn.yml", "--format", "json"])
+        .output()?;
+    assert!(check.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&check.stdout)?;
+    assert_eq!(parsed["valid"], true);
+    assert_eq!(parsed["warnings"].as_array().unwrap().len(), 1);
+
+    Ok(())
+}

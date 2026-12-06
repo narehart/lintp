@@ -18,6 +18,8 @@ pub enum Format {
     Human,
     /// A single JSON object, for CI annotations and editor integrations
     Json,
+    /// GitHub Actions workflow commands (`::error file=...::...`) for PR diffs
+    Github,
 }
 
 /// The whole run, whatever `--verbose` chose to list.
@@ -105,7 +107,48 @@ pub fn write_report<W: Write>(
     };
 
     match format {
-        Format::Human => write_human(out, &listed, &counts)?,
+        Format::Human => {
+            for result in &listed {
+                match result {
+                    LintResult::Success(path) => {
+                        writeln!(out, "{} {}", "✓".green(), path.display())?;
+                    }
+                    LintResult::Failure {
+                        path,
+                        rule,
+                        message,
+                    } => {
+                        let formatted_msg = match message.rsplit_once(" (failed: ") {
+                            Some((head, tail)) => {
+                                format!("{head}{}", format!(" (failed: {tail}").dimmed())
+                            }
+                            None => message.clone(),
+                        };
+                        writeln!(
+                            out,
+                            "{} {} - {} - {formatted_msg}",
+                            "✗".red(),
+                            path.display().to_string().cyan(),
+                            rule.dimmed(),
+                        )?;
+                    }
+                }
+            }
+            let summary = if counts.failed == 0 {
+                format!(
+                    "All files and directories match the configured rules ({} checked).",
+                    counts.checked
+                )
+                .green()
+            } else {
+                format!(
+                    "Some files or directories do not match the configured rules ({} of {} failed).",
+                    counts.failed, counts.checked
+                )
+                .red()
+            };
+            writeln!(out, "{summary}")?;
+        }
         Format::Json => {
             let report = JsonReport {
                 summary: counts,
@@ -115,47 +158,31 @@ pub fn write_report<W: Write>(
             serde_json::to_writer_pretty(&mut *out, &report)?;
             writeln!(out)?;
         }
+        Format::Github => {
+            for result in results {
+                if let LintResult::Failure {
+                    path,
+                    rule,
+                    message,
+                } = result
+                {
+                    let raw = forward_slashes(&path.display().to_string());
+                    let file = raw.strip_prefix("./").unwrap_or(&raw);
+                    let title = escape_github_value(&format!("lintp ({rule})"));
+                    let body = escape_github_value(message);
+                    writeln!(out, "::error file={file},title={title}::{body}")?;
+                }
+            }
+        }
     }
 
     Ok(failed == 0)
 }
 
-fn write_human<W: Write>(out: &mut W, listed: &[&LintResult], counts: &Summary) -> Result<()> {
-    for result in listed {
-        match result {
-            LintResult::Success(path) => writeln!(out, "{} {}", "✓".green(), path.display())?,
-            LintResult::Failure {
-                path,
-                rule,
-                message,
-            } => writeln!(
-                out,
-                "{} {} - {} - {}",
-                "✗".red(),
-                path.display(),
-                rule,
-                message
-            )?,
-        }
-    }
-
-    let summary = if counts.failed == 0 {
-        format!(
-            "All files and directories match the configured rules ({} checked).",
-            counts.checked
-        )
-        .green()
-    } else {
-        format!(
-            "Some files or directories do not match the configured rules ({} of {} failed).",
-            counts.failed, counts.checked
-        )
-        .red()
-    };
-
-    writeln!(out, "{summary}")?;
-
-    Ok(())
+fn escape_github_value(s: &str) -> String {
+    s.replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A")
 }
 
 #[derive(Serialize)]
@@ -183,68 +210,62 @@ pub fn write_explanation<W: Write>(
 ) -> Result<bool> {
     let passed = !matches!(explanation.result, Some(LintResult::Failure { .. }));
 
-    match format {
-        Format::Json => {
-            let doc = JsonExplanation {
-                path: forward_slashes(&explanation.path.display().to_string()),
-                is_dir: explanation.is_dir,
-                ignored_by: explanation.ignored_by.as_deref(),
-                matched_scope: explanation.matched_scope.as_deref(),
-                rule_key: explanation.rule_key.as_deref(),
-                rule: explanation.rule_expr.as_deref(),
-                variables: explanation
-                    .variables
-                    .iter()
-                    .map(|(k, v)| (*k, v.as_str()))
-                    .collect(),
-                result: explanation.result.as_ref().map(JsonResult::from),
-            };
-            serde_json::to_writer_pretty(&mut *out, &doc)?;
-            writeln!(out)?;
-        }
-        Format::Human => {
-            let kind = if explanation.is_dir {
-                "directory"
-            } else {
-                "file"
-            };
-            writeln!(out, "Path: {} ({kind})", explanation.path.display())?;
+    if format == Format::Json {
+        let doc = JsonExplanation {
+            path: forward_slashes(&explanation.path.display().to_string()),
+            is_dir: explanation.is_dir,
+            ignored_by: explanation.ignored_by.as_deref(),
+            matched_scope: explanation.matched_scope.as_deref(),
+            rule_key: explanation.rule_key.as_deref(),
+            rule: explanation.rule_expr.as_deref(),
+            variables: explanation
+                .variables
+                .iter()
+                .map(|(k, v)| (*k, v.as_str()))
+                .collect(),
+            result: explanation.result.as_ref().map(JsonResult::from),
+        };
+        serde_json::to_writer_pretty(&mut *out, &doc)?;
+        writeln!(out)?;
+        return Ok(passed);
+    }
 
-            if let Some(pattern) = &explanation.ignored_by {
-                writeln!(
-                    out,
-                    "Status: {} (matched ignore pattern '{pattern}')",
-                    "ignored".yellow()
-                )?;
-                return Ok(true);
-            }
+    let kind = if explanation.is_dir {
+        "directory"
+    } else {
+        "file"
+    };
+    writeln!(out, "Path: {} ({kind})", explanation.path.display())?;
 
-            let scope = explanation.matched_scope.as_deref().unwrap_or("<global>");
-            writeln!(out, "Scope: {scope}")?;
+    if let Some(pattern) = &explanation.ignored_by {
+        writeln!(
+            out,
+            "Status: {} (matched ignore pattern '{pattern}')",
+            "ignored".yellow()
+        )?;
+        return Ok(true);
+    }
 
-            match (&explanation.rule_key, &explanation.rule_expr) {
-                (Some(key), Some(expr)) => {
-                    writeln!(out, "Rule key: {key}")?;
-                    writeln!(out, "Rule: {expr}")?;
-                }
-                _ => {
-                    writeln!(out, "Rule: <none>")?;
-                }
-            }
+    writeln!(
+        out,
+        "Scope: {}",
+        explanation.matched_scope.as_deref().unwrap_or("<global>")
+    )?;
+    if let (Some(key), Some(expr)) = (&explanation.rule_key, &explanation.rule_expr) {
+        writeln!(out, "Rule key: {key}\nRule: {expr}")?;
+    } else {
+        writeln!(out, "Rule: <none>")?;
+    }
 
-            writeln!(out, "Variables:")?;
-            for (name, value) in &explanation.variables {
-                writeln!(out, "  ${name} = \"{value}\"")?;
-            }
+    writeln!(out, "Variables:")?;
+    for (name, value) in &explanation.variables {
+        writeln!(out, "  ${name} = \"{value}\"")?;
+    }
 
-            match &explanation.result {
-                Some(LintResult::Success(_)) | None => {
-                    writeln!(out, "Outcome: {} pass", "✓".green())?;
-                }
-                Some(LintResult::Failure { message, .. }) => {
-                    writeln!(out, "Outcome: {} fail — {message}", "✗".red())?;
-                }
-            }
+    match &explanation.result {
+        Some(LintResult::Success(_)) | None => writeln!(out, "Outcome: {} pass", "✓".green())?,
+        Some(LintResult::Failure { message, .. }) => {
+            writeln!(out, "Outcome: {} fail — {message}", "✗".red())?;
         }
     }
 
@@ -412,5 +433,28 @@ mod tests {
         assert!(success);
         assert_eq!(parsed["summary"]["failed"], 0);
         assert!(parsed["results"].as_array().expect("an array").is_empty());
+    }
+
+    #[test]
+    fn github_format_emits_workflow_commands_and_escapes_special_chars() {
+        let results = vec![
+            LintResult::Success(PathBuf::from("./src/good-file.js")),
+            LintResult::Failure {
+                path: PathBuf::from("./src/badFile.js"),
+                rule: ".js".to_string(),
+                message: "100% bad\nnext line".to_string(),
+            },
+        ];
+        let (out, success) = render(Format::Github, false, &results);
+        assert!(!success);
+        assert_eq!(
+            out,
+            "::error file=src/badFile.js,title=lintp (.js)::100%25 bad%0Anext line\n"
+        );
+
+        let clean = vec![LintResult::Success(PathBuf::from("./src/good-file.js"))];
+        let (clean_out, clean_ok) = render(Format::Github, false, &clean);
+        assert!(clean_ok);
+        assert!(clean_out.is_empty());
     }
 }

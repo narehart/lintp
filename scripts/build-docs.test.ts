@@ -252,6 +252,19 @@ describe("build-docs", () => {
       expect(html).toContain('class="cbody"');
       expect(html).not.toContain("<pre><code");
     });
+
+    it("publishes the JSON Schema alongside the docs site", () => {
+      const schemaRaw = readFileSync(
+        path.join(outDir, "lintp.schema.json"),
+        "utf8"
+      );
+      const schema = JSON.parse(schemaRaw) as {
+        $id: string;
+        required: string[];
+      };
+      expect(schema.$id).toContain("lintp.schema.json");
+      expect(schema.required).toContain("lintp");
+    });
   });
 });
 
