@@ -124,7 +124,7 @@ fn test_valid_project() -> Result<()> {
 
     // Check that the output contains success message
     assert!(
-        stdout.contains("All files and directories match the configured rules"),
+        stdout.contains("checked, 0 failed"),
         "Expected success message, got: {stdout}"
     );
 
@@ -172,11 +172,10 @@ fn test_project_with_errors() -> Result<()> {
         "Should report app.js"
     );
 
-    // Check that the output contains the failure message
+    // Check that the output contains the failure summary
     assert!(
-        stdout.contains("Some files or directories do not match the configured rules")
-            || stderr.contains("Some files or directories do not match the configured rules"),
-        "Expected failure message"
+        stdout.contains("failed"),
+        "Expected failure message, got: {stdout}"
     );
 
     Ok(())
@@ -215,7 +214,7 @@ fn test_with_custom_config_path() -> Result<()> {
 
     // Check that the output contains success message
     assert!(
-        stdout.contains("All files and directories match the configured rules"),
+        stdout.contains("checked, 0 failed"),
         "Expected success message, got: {stdout}"
     );
 
@@ -407,7 +406,7 @@ fn test_check_config_flag() -> Result<()> {
         .arg("--check-config")
         .output()?;
     assert!(human.status.success());
-    assert!(String::from_utf8_lossy(&human.stdout).contains("Config is valid"));
+    assert!(String::from_utf8_lossy(&human.stdout).contains("is valid"));
 
     let json = Command::new(&binary_path)
         .current_dir(&test_project.root_path)
@@ -440,7 +439,7 @@ fn test_explain_flag() -> Result<()> {
         .args(["--explain", "src/index.js"])
         .output()?;
     assert!(pass_out.status.success());
-    assert!(String::from_utf8_lossy(&pass_out.stdout).contains("Outcome:"));
+    assert!(String::from_utf8_lossy(&pass_out.stdout).contains("✓ pass"));
 
     Ok(())
 }
@@ -535,12 +534,12 @@ fn test_init_generates_valid_config_and_refuses_overwrite() -> Result<()> {
         String::from_utf8_lossy(&check.stderr)
     );
 
-    // Running --init again must refuse to overwrite.
+    // Running --init again must refuse to overwrite (exit code 2 for runtime/config error).
     let second = Command::new(&binary_path)
         .current_dir(temp.path())
         .arg("--init")
         .output()?;
-    assert_eq!(second.status.code(), Some(1));
+    assert_eq!(second.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&second.stderr).contains("already exists"));
 
     Ok(())
@@ -587,6 +586,120 @@ fn test_github_format_quiet_color_and_check_config_warnings() -> Result<()> {
     let parsed: serde_json::Value = serde_json::from_slice(&check.stdout)?;
     assert_eq!(parsed["valid"], true);
     assert_eq!(parsed["warnings"].as_array().unwrap().len(), 1);
+
+    let check_gh = Command::new(&binary_path)
+        .current_dir(&test_project.root_path)
+        .args(["--check-config", "-c", "warn.yml", "--format", "github"])
+        .output()?;
+    assert!(check_gh.status.success());
+    assert!(
+        String::from_utf8_lossy(&check_gh.stdout).contains("::warning file=warn.yml::"),
+        "expected github warning command"
+    );
+
+    Ok(())
+}
+
+/// CLI DX checks: exit code 2 for runtime/config errors, `--check-config --format json`
+/// errors on stdout, conflicting flags, `--explain` root normalization and `--respect-gitignore`,
+/// nonexistent path errors, and rename suggestions.
+#[test]
+fn test_cli_dx_exit_codes_json_errors_explain_parity_and_suggestions() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let binary_path = PathBuf::from(env!("CARGO_BIN_EXE_lintp"));
+
+    std::fs::write(
+        root.join("lintp.yml"),
+        "lintp:\n  config:\n    .ts: \"kebab-case && $PARENT == \\\".\\\"\"\n  ignore: []\n",
+    )?;
+    std::fs::write(root.join("BadName.ts"), "")?;
+    std::fs::write(root.join(".gitignore"), "IgnoredFile.ts\n")?;
+    std::fs::write(root.join("IgnoredFile.ts"), "")?;
+
+    // Full lint and `--explain` agree on root `$PARENT == "."` and emit rename suggestion.
+    let lint_out = Command::new(&binary_path).current_dir(root).output()?;
+    assert_eq!(lint_out.status.code(), Some(1));
+    let lint_stdout = String::from_utf8_lossy(&lint_out.stdout);
+    assert!(
+        lint_stdout.contains("(e.g. bad-name.ts)"),
+        "expected rename suggestion, got: {lint_stdout}"
+    );
+
+    let explain_out = Command::new(&binary_path)
+        .current_dir(root)
+        .args(["--explain", "BadName.ts"])
+        .output()?;
+    assert_eq!(explain_out.status.code(), Some(1));
+    let explain_stdout = String::from_utf8_lossy(&explain_out.stdout);
+    assert!(
+        explain_stdout.contains("$PARENT=\".\""),
+        "got: {explain_stdout}"
+    );
+    assert!(
+        explain_stdout.contains("(e.g. bad-name.ts)"),
+        "got: {explain_stdout}"
+    );
+
+    // `--explain --respect-gitignore` honors CLI gitignore override.
+    let ignored_explain = Command::new(&binary_path)
+        .current_dir(root)
+        .args(["--explain", "IgnoredFile.ts", "--respect-gitignore"])
+        .output()?;
+    assert!(ignored_explain.status.success());
+    assert!(
+        String::from_utf8_lossy(&ignored_explain.stdout).contains("ignored"),
+        "expected gitignored path to be reported as ignored"
+    );
+
+    // `--explain` on nonexistent path flags `(file, does not exist)`.
+    let missing_explain = Command::new(&binary_path)
+        .current_dir(root)
+        .args(["--explain", "FutureFile.ts"])
+        .output()?;
+    assert_eq!(missing_explain.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&missing_explain.stdout).contains("does not exist"),
+        "expected does not exist tag"
+    );
+
+    // Nonexistent explicit target exits 2 with a clean error message.
+    let missing_target = Command::new(&binary_path)
+        .current_dir(root)
+        .arg("no-such-path")
+        .output()?;
+    assert_eq!(missing_target.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&missing_target.stderr).contains("Path not found: no-such-path")
+    );
+
+    // Conflicting mode flags exit 2 via clap.
+    let conflict = Command::new(&binary_path)
+        .current_dir(root)
+        .args(["--check-config", "--explain", "BadName.ts"])
+        .output()?;
+    assert_eq!(conflict.status.code(), Some(2));
+
+    // `--check-config --format json` emits valid JSON with valid=false and exits 2 on bad config.
+    std::fs::write(
+        root.join("broken.yml"),
+        "lintp:\n  config:\n    .ts: '$NAME = \"a.ts\"'\n",
+    )?;
+    let bad_json = Command::new(&binary_path)
+        .current_dir(root)
+        .args(["--check-config", "-c", "broken.yml", "--format", "json"])
+        .output()?;
+    assert_eq!(bad_json.status.code(), Some(2));
+    let parsed: serde_json::Value = serde_json::from_slice(&bad_json.stdout)?;
+    assert_eq!(parsed["valid"], false);
+    assert!(
+        parsed["error"]
+            .as_str()
+            .unwrap()
+            .contains("end of expression"),
+        "expected friendly renamed Pest rules, got: {}",
+        parsed["error"]
+    );
 
     Ok(())
 }

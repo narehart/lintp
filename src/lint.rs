@@ -9,8 +9,8 @@ use walkdir::WalkDir;
 use crate::config::{ParsedConfig, RuleEntry};
 use crate::dsl::ast::{BinaryOperator, Expression};
 use crate::dsl::evaluator::{
-    builtin_matcher, evaluate_impl, DirCache, EvalContext, EvalVars, FsCache, GlobCache,
-    RegexCache, Value,
+    builtin_matcher, evaluate_impl, suggest_case_rename, DirCache, EvalContext, EvalVars, FsCache,
+    GlobCache, RegexCache, Value,
 };
 use crate::dsl::parser::parse_expression;
 use crate::util::forward_slashes_cow;
@@ -44,6 +44,8 @@ pub enum LintResult {
 pub struct PathExplanation {
     /// The path that was inspected.
     pub path: PathBuf,
+    /// Whether the path currently exists on disk.
+    pub exists: bool,
     /// Whether the path is treated as a directory (including symlinked dirs).
     pub is_dir: bool,
     /// First `ignore:` (or `.gitignore`) pattern that excluded this path, if any.
@@ -56,6 +58,8 @@ pub struct PathExplanation {
     pub rule_expr: Option<String>,
     /// Built-in variable values visible to the rule (`NAME`, `BASENAME`, `EXT`, `PATH`, `PARENT`).
     pub variables: Vec<(&'static str, String)>,
+    /// Concrete rename suggestion when a built-in case matcher failed.
+    pub suggestion: Option<String>,
     /// The final lint outcome (when not ignored).
     pub result: Option<LintResult>,
 }
@@ -270,8 +274,10 @@ fn run_lint_internal(
             if verbose {
                 println!("Checking: {}", rel_path.display());
             }
+            let eval_path = normalize_eval_path(target, &rel_path);
             let result = check_single_path(
                 target,
+                &eval_path,
                 &rel_path,
                 &name,
                 false,
@@ -323,9 +329,11 @@ fn run_lint_internal(
             let name = path_file_name(path)?;
             let is_dir =
                 entry.file_type().is_dir() || (entry.path_is_symlink() && entry.path().is_dir());
+            let eval_path = normalize_eval_path(path, &rel_path);
 
             let result = check_single_path(
                 path,
+                &eval_path,
                 &rel_path,
                 &name,
                 is_dir,
@@ -355,18 +363,35 @@ pub fn explain_path(
     target: &Path,
     config: &ParsedConfig,
 ) -> std::result::Result<PathExplanation, crate::Error> {
-    let gitignore_root = config.raw.lintp.respect_gitignore.then_some(root);
+    explain_path_with_gitignore(root, target, config, false)
+}
+
+/// Like [`explain_path`], with an explicit `respect_gitignore` override
+/// mirroring the CLI `--respect-gitignore` flag.
+///
+/// # Errors
+///
+/// Same error conditions as [`explain_path`].
+pub fn explain_path_with_gitignore(
+    root: &Path,
+    target: &Path,
+    config: &ParsedConfig,
+    respect_gitignore: bool,
+) -> std::result::Result<PathExplanation, crate::Error> {
+    let gitignore_root = (respect_gitignore || config.raw.lintp.respect_gitignore).then_some(root);
     let compiled = CompiledMatchers::compile(config, gitignore_root)?;
     let mut caches = LintCaches::new(&config.parsed_rules);
 
     let rel_path = compute_rel_path(root, target);
+    let eval_path = normalize_eval_path(target, &rel_path);
     let name = path_file_name(target)?;
+    let exists = target.exists();
     let is_dir = target.is_dir();
 
     let ignored_by =
         first_matching_ignore(&rel_path, &compiled.ignore, true).map(|p| p.as_str().to_string());
 
-    let extracted = ExtractedVars::from_path(target);
+    let extracted = ExtractedVars::from_path(&eval_path);
     let variables = vec![
         ("NAME", name.to_string()),
         ("BASENAME", extracted.basename.to_string()),
@@ -381,12 +406,14 @@ pub fn explain_path(
     if ignored_by.is_some() {
         return Ok(PathExplanation {
             path: target.to_path_buf(),
+            exists,
             is_dir,
             ignored_by,
             matched_scope: None,
             rule_key: None,
             rule_expr: None,
             variables,
+            suggestion: None,
             result: None,
         });
     }
@@ -399,44 +426,61 @@ pub fn explain_path(
         &compiled.path_rules,
     );
 
-    let (matched_scope, rule_key, rule_expr, result) = if let Some((scope, key, entry)) = matched {
-        let eval_result = evaluate_rule_entry(
-            target,
-            &name,
-            is_dir,
-            root,
-            key,
-            entry,
-            &config.parsed_matchers,
-            &mut caches,
-        )
-        .map_err(|e| crate::Error::Dsl(format!("{e:#}")))?;
+    let (matched_scope, rule_key, rule_expr, suggestion, result) =
+        if let Some((scope, key, entry)) = matched {
+            let (eval_result, suggestion) = evaluate_rule_entry(
+                target,
+                &eval_path,
+                &name,
+                is_dir,
+                root,
+                key,
+                entry,
+                &config.parsed_matchers,
+                &mut caches,
+            )
+            .map_err(|e| crate::Error::Dsl(format!("{e:#}")))?;
 
-        (
-            scope.map(ToString::to_string),
-            Some(key.to_string()),
-            Some(entry.rule.clone()),
-            Some(eval_result),
-        )
-    } else {
-        (
-            None,
-            None,
-            None,
-            Some(LintResult::Success(target.to_path_buf())),
-        )
-    };
+            (
+                scope.map(ToString::to_string),
+                Some(key.to_string()),
+                Some(entry.rule.clone()),
+                suggestion,
+                Some(eval_result),
+            )
+        } else {
+            (
+                None,
+                None,
+                None,
+                None,
+                Some(LintResult::Success(target.to_path_buf())),
+            )
+        };
 
     Ok(PathExplanation {
         path: target.to_path_buf(),
+        exists,
         is_dir,
         ignored_by: None,
         matched_scope,
         rule_key,
         rule_expr,
         variables,
+        suggestion,
         result,
     })
+}
+
+/// Anchor relative paths with a leading `./` matching `WalkDir::new(".")` so
+/// rules referencing `$PARENT == "."` or `contains($PATH, "/tests/")` evaluate
+/// identically across full-tree walks, single-file runs, and `--explain`.
+fn normalize_eval_path<'a>(path: &'a Path, rel_path: &Path) -> Cow<'a, Path> {
+    if path.is_relative() && !path.starts_with("..") && !rel_path.as_os_str().is_empty() {
+        Cow::Owned(Path::new(".").join(rel_path))
+    } else {
+        Cow::Borrowed(path)
+    }
 }
 
 fn path_is_within(root: &Path, candidate: &Path) -> bool {
@@ -562,6 +606,7 @@ fn find_matching_rule<'a>(
 #[allow(clippy::too_many_arguments)]
 fn check_single_path(
     path: &Path,
+    eval_path: &Path,
     rel_path: &Path,
     name: &str,
     is_dir: bool,
@@ -582,6 +627,7 @@ fn check_single_path(
 
     evaluate_rule_entry(
         path,
+        eval_path,
         name,
         is_dir,
         root_dir,
@@ -590,6 +636,7 @@ fn check_single_path(
         &config.parsed_matchers,
         caches,
     )
+    .map(|(result, _)| result)
     .map_err(|e| crate::Error::Dsl(format!("{e:#}")))
 }
 
@@ -631,6 +678,7 @@ impl<'a> ExtractedVars<'a> {
 #[allow(clippy::too_many_arguments)]
 fn evaluate_rule_entry(
     path: &Path,
+    eval_path: &Path,
     name: &str,
     is_dir: bool,
     root_dir: &Path,
@@ -638,8 +686,8 @@ fn evaluate_rule_entry(
     entry: &RuleEntry,
     custom_matchers: &HashMap<String, Expression>,
     caches: &mut LintCaches,
-) -> Result<LintResult> {
-    let extracted = ExtractedVars::from_path(path);
+) -> Result<(LintResult, Option<String>)> {
+    let extracted = ExtractedVars::from_path(eval_path);
     let rule_str = &entry.rule;
     caches.ensure_rule_parsed(rule_str)?;
     let rule_expr = caches.get_rule_expr(rule_str);
@@ -667,33 +715,52 @@ fn evaluate_rule_entry(
         .with_context(|| format!("Error evaluating rule '{rule_key}' on '{}'", path.display()))?;
 
     match value {
-        Value::Boolean(true) => Ok(LintResult::Success(path.to_path_buf())),
+        Value::Boolean(true) => Ok((LintResult::Success(path.to_path_buf()), None)),
         Value::Boolean(false) => {
             let mut message = match &entry.message {
                 Some(custom) => custom.clone(),
-                None => format!("Does not match rule: {rule_str}"),
+                None => format!("expected {rule_str}"),
             };
-            if let Some(failed) = explain_failure(rule_expr, &context) {
+            let failed_exprs = failed_conjuncts(rule_expr, &context);
+            if let Some(failed) = format_failed_conjuncts(&failed_exprs) {
                 let _ = write!(message, " (failed: {failed})");
             }
-            Ok(LintResult::Failure {
+            let suggestion = suggest_rename_for_failure(
+                rule_expr,
+                &failed_exprs,
+                &extracted.basename,
+                &extracted.ext,
+                is_dir,
+            );
+            if let Some(ref suggested) = suggestion {
+                let _ = write!(message, " (e.g. {suggested})");
+            }
+            Ok((
+                LintResult::Failure {
+                    path: path.to_path_buf(),
+                    rule: rule_key.to_string(),
+                    message,
+                },
+                suggestion,
+            ))
+        }
+        _ => Ok((
+            LintResult::Failure {
                 path: path.to_path_buf(),
                 rule: rule_key.to_string(),
-                message,
-            })
-        }
-        _ => Ok(LintResult::Failure {
-            path: path.to_path_buf(),
-            rule: rule_key.to_string(),
-            message: format!("Rule did not evaluate to a boolean: {rule_str}"),
-        }),
+                message: format!("Rule did not evaluate to a boolean: {rule_str}"),
+            },
+            None,
+        )),
     }
 }
 
 /// When a rule is a chain of `&&` conjuncts (including when wrapped in a single
-/// named custom matcher), pinpoint the ones that failed so the user doesn't
-/// have to bisect a composed rule by hand.
-fn explain_failure(rule_expr: &Expression, context: &EvalContext) -> Option<String> {
+/// named custom matcher), return the conjuncts that did not evaluate to `true`.
+fn failed_conjuncts<'a>(
+    rule_expr: &'a Expression,
+    context: &EvalContext<'a>,
+) -> Vec<&'a Expression> {
     let mut conjuncts = Vec::new();
     let effective = match rule_expr {
         Expression::Reference(name) => context
@@ -706,20 +773,49 @@ fn explain_failure(rule_expr: &Expression, context: &EvalContext) -> Option<Stri
     collect_conjuncts(effective, &mut conjuncts);
 
     if conjuncts.len() < 2 {
-        return None;
+        return Vec::new();
     }
 
-    let failed: Vec<String> = conjuncts
-        .iter()
+    conjuncts
+        .into_iter()
         .filter(|conjunct| !matches!(evaluate_impl(conjunct, context), Ok(Value::Boolean(true))))
-        .map(ToString::to_string)
-        .collect();
+        .collect()
+}
 
+fn format_failed_conjuncts(failed: &[&Expression]) -> Option<String> {
     if failed.is_empty() {
         None
     } else {
-        Some(failed.join(", "))
+        Some(
+            failed
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
     }
+}
+
+fn suggest_rename_for_failure(
+    rule_expr: &Expression,
+    failed: &[&Expression],
+    basename: &str,
+    ext: &str,
+    is_dir: bool,
+) -> Option<String> {
+    if let Expression::Reference(name) = rule_expr {
+        if let Some(s) = suggest_case_rename(basename, ext, is_dir, name) {
+            return Some(s);
+        }
+    }
+    for expr in failed {
+        if let Expression::Reference(name) = expr {
+            if let Some(s) = suggest_case_rename(basename, ext, is_dir, name) {
+                return Some(s);
+            }
+        }
+    }
+    None
 }
 
 fn collect_conjuncts<'a>(expr: &'a Expression, out: &mut Vec<&'a Expression>) {

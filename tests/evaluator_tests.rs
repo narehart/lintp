@@ -443,3 +443,49 @@ fn test_evaluate_errors() {
     let result = evaluate(&expr, &context);
     assert!(result.is_err());
 }
+
+#[test]
+fn test_suggest_case_rename_covers_all_builtin_conventions() {
+    use lintp::dsl::evaluator::suggest_case_rename;
+
+    assert_eq!(
+        suggest_case_rename("BadFileName", "ts", false, "kebab-case"),
+        Some("bad-file-name.ts".to_string())
+    );
+    assert_eq!(
+        suggest_case_rename("HTTPServer", "rs", false, "snake-case"),
+        Some("http_server.rs".to_string())
+    );
+    assert_eq!(
+        suggest_case_rename("my-helper", "js", false, "camelCase"),
+        Some("myHelper.js".to_string())
+    );
+    assert_eq!(
+        suggest_case_rename("my_button", "tsx", false, "PascalCase"),
+        Some("MyButton.tsx".to_string())
+    );
+    assert_eq!(
+        suggest_case_rename("myConfig", "md", false, "SCREAMING_SNAKE_CASE"),
+        Some("MY_CONFIG.md".to_string())
+    );
+    // Directories do not append an extension.
+    assert_eq!(
+        suggest_case_rename("MyComponents", "", true, "kebab-case"),
+        Some("my-components".to_string())
+    );
+    // Dotfiles, empty names, non-case matchers, and already-conforming names return None.
+    assert_eq!(suggest_case_rename(".codex", "", true, "kebab-case"), None);
+    assert_eq!(suggest_case_rename("", "ts", false, "kebab-case"), None);
+    assert_eq!(
+        suggest_case_rename("BadName", "ts", false, "custom-matcher"),
+        None
+    );
+    assert_eq!(
+        suggest_case_rename("good-name", "ts", false, "kebab-case"),
+        None
+    );
+    assert_eq!(
+        suggest_case_rename("123invalid", "js", false, "camelCase"),
+        None
+    );
+}
