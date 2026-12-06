@@ -414,8 +414,8 @@ fn parse_rules(
             continue;
         }
 
-        let expr = parse_expression(rule_str)
-            .with_context(|| format!("Failed to parse {location}: {rule_str}"))?;
+        let expr =
+            parse_expression(rule_str).with_context(|| format!("Failed to parse {location}"))?;
 
         validate_expression(&expr, &location, matchers, false)?;
 

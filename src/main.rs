@@ -26,13 +26,22 @@ enum ColorMode {
     Never,
 }
 
+const AFTER_HELP: &str = "\
+Examples:
+  lintp                       Lint the current directory
+  lintp src/ tests/           Lint specific files or directories
+  lintp --init                Generate a starter lintp.yml
+  lintp --explain src/main.rs Show which rule applies to a path
+
+Docs: https://narehart.github.io/lintp/";
+
 #[derive(Parser)]
 #[allow(clippy::struct_excessive_bools)]
 #[command(
     author,
     version,
     about = "File system linter with DSL",
-    after_help = "Docs: https://narehart.github.io/lintp/"
+    after_help = AFTER_HELP
 )]
 struct Cli {
     /// Path to the lintp.yml config file
@@ -44,7 +53,7 @@ struct Cli {
     paths: Vec<PathBuf>,
 
     /// Show passing files as well as failures
-    #[arg(short, long)]
+    #[arg(short, long, conflicts_with = "quiet")]
     verbose: bool,
 
     /// Suppress all output and report status via exit code only
@@ -64,15 +73,15 @@ struct Cli {
     respect_gitignore: bool,
 
     /// Validate the config file (including warnings) and exit without walking
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["init", "explain"])]
     check_config: bool,
 
     /// Explain which scope, rule, and variables apply to a single path
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["init", "check_config"])]
     explain: Option<PathBuf>,
 
     /// Generate a starter lintp.yml in the target directory
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["check_config", "explain"])]
     init: bool,
 }
 
@@ -155,21 +164,27 @@ fn determine_root(config_path: &Path, auto_discovered: bool, targets: &[PathBuf]
     PathBuf::from(".")
 }
 
-/// Build a starter `lintp.yml` tailored to the project files present in `dir`.
-fn generate_starter_config(dir: &Path) -> String {
+/// Build a starter `lintp.yml` tailored to the project files present in `dir`,
+/// returning the generated YAML and a list of detected project traits.
+fn generate_starter_config(dir: &Path) -> (String, Vec<&'static str>) {
     let mut rules = Vec::new();
+    let mut detected = Vec::new();
     if dir.join("Cargo.toml").is_file() {
         rules.push("    .rs: \"snake-case\"");
+        detected.push("Rust");
     }
     if dir.join("tsconfig.json").is_file() {
         rules.push("    .ts: \"kebab-case\"");
         rules.push("    .tsx: \"pascal-case\"");
+        detected.push("TypeScript");
     } else if dir.join("package.json").is_file() {
         rules.push("    .js: \"kebab-case\"");
         rules.push("    .jsx: \"pascal-case\"");
+        detected.push("JavaScript");
     }
     if dir.join("pyproject.toml").is_file() {
         rules.push("    .py: \"snake-case\"");
+        detected.push("Python");
     }
     if rules.is_empty() {
         rules.push("    .js: \"kebab-case\"");
@@ -198,6 +213,7 @@ fn generate_starter_config(dir: &Path) -> String {
     }
 
     let respect_gitignore = if dir.join(".gitignore").is_file() {
+        detected.push(".gitignore");
         "\n  respect-gitignore: true\n"
     } else {
         ""
@@ -210,7 +226,7 @@ fn generate_starter_config(dir: &Path) -> String {
         .collect::<Vec<_>>()
         .join("\n");
 
-    format!(
+    let content = format!(
         "# yaml-language-server: $schema=https://narehart.github.io/lintp/lintp.schema.json\n\
          lintp:\n\
          \x20\x20# Built-in matchers available without configuration:\n\
@@ -220,29 +236,64 @@ fn generate_starter_config(dir: &Path) -> String {
          {respect_gitignore}\
          \x20\x20ignore:\n\
          {ignore_block}\n"
-    )
+    );
+    (content, detected)
+}
+
+fn display_rel_to_cwd(path: &Path) -> String {
+    let shown = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| path.strip_prefix(&cwd).ok().map(Path::to_path_buf))
+        .unwrap_or_else(|| path.to_path_buf());
+    let s = lintp::util::forward_slashes(&shown.display().to_string());
+    s.strip_prefix("./").unwrap_or(&s).to_string()
 }
 
 fn run_init(target_dir: &Path, out: &mut impl Write, quiet: bool) -> Result<()> {
+    if !target_dir.is_dir() {
+        bail!("Target directory not found: {}", target_dir.display());
+    }
     for existing in CONFIG_FILENAMES {
         let candidate = target_dir.join(existing);
         if candidate.exists() {
             bail!(
                 "Config file already exists at {}. Remove it first if you want to regenerate.",
-                candidate.display()
+                display_rel_to_cwd(&candidate)
             );
         }
     }
 
     let dest = target_dir.join("lintp.yml");
-    std::fs::write(&dest, generate_starter_config(target_dir))?;
+    let (content, detected) = generate_starter_config(target_dir);
+    std::fs::write(&dest, content)?;
     if !quiet {
-        writeln!(out, "Created {}", dest.display())?;
+        let suffix = if detected.is_empty() {
+            String::new()
+        } else {
+            format!(" (detected: {})", detected.join(", "))
+        };
+        writeln!(
+            out,
+            "{} Created {}{}",
+            "✓".green(),
+            display_rel_to_cwd(&dest).cyan(),
+            suffix.dimmed(),
+        )?;
+        writeln!(
+            out,
+            "  Run `lintp` to check paths, or `lintp --explain <path>` to inspect a rule."
+        )?;
     }
     Ok(())
 }
 
-fn run() -> Result<bool> {
+enum CliOutcome {
+    Passed,
+    LintFailed,
+    AlreadyReportedError,
+}
+
+fn run() -> Result<CliOutcome> {
     let cli = Cli::parse();
 
     match cli.color {
@@ -262,66 +313,144 @@ fn run() -> Result<bool> {
 
     if cli.init {
         run_init(&targets[0], &mut out, cli.quiet)?;
-        return Ok(true);
+        return Ok(CliOutcome::Passed);
+    }
+
+    if cli.check_config {
+        return run_check_config(cli.config, cli.format, cli.quiet, &targets[0], &mut out);
     }
 
     let (config_path, auto_discovered) = resolve_config_path(cli.config, &targets[0])?;
     let config = config::load_config(&config_path)?;
     let root = determine_root(&config_path, auto_discovered, &targets);
 
-    if cli.check_config {
-        let warnings = config::lint_config(&config);
-        if !cli.quiet {
-            match cli.format {
-                Format::Human | Format::Github => {
-                    writeln!(out, "Config is valid: {}", config_path.display())?;
-                    for warning in &warnings {
-                        eprintln!("{} {warning}", "warning:".yellow());
-                    }
-                }
-                Format::Json => {
-                    let doc = serde_json::json!({
-                        "valid": true,
-                        "config": lintp::util::forward_slashes(&config_path.display().to_string()),
-                        "warnings": warnings,
-                    });
-                    serde_json::to_writer_pretty(&mut out, &doc)?;
-                    writeln!(out)?;
-                }
-            }
-        }
-        return Ok(true);
+    if let Some(target) = cli.explain {
+        let explanation =
+            lint::explain_path_with_gitignore(&root, &target, &config, cli.respect_gitignore)?;
+        let passed = if cli.quiet {
+            !matches!(explanation.result, Some(lint::LintResult::Failure { .. }))
+        } else {
+            report::write_explanation(&mut out, &explanation, cli.format)?
+        };
+        return Ok(if passed {
+            CliOutcome::Passed
+        } else {
+            CliOutcome::LintFailed
+        });
     }
 
-    if let Some(target) = cli.explain {
-        let explanation = lint::explain_path(&root, &target, &config)?;
-        if cli.quiet {
-            return Ok(!matches!(
-                explanation.result,
-                Some(lint::LintResult::Failure { .. })
-            ));
+    for target in &targets {
+        if !target.exists() {
+            bail!("Path not found: {}", target.display());
         }
-        return report::write_explanation(&mut out, &explanation, cli.format);
     }
 
     let results = lint::run_lint_paths(&root, &targets, &config, cli.respect_gitignore)?;
 
-    if cli.quiet {
-        return Ok(!results
+    let passed = if cli.quiet {
+        !results
             .iter()
-            .any(|r| matches!(r, lint::LintResult::Failure { .. })));
-    }
+            .any(|r| matches!(r, lint::LintResult::Failure { .. }))
+    } else {
+        report::write_report(&mut out, &results, cli.format, cli.verbose)?
+    };
 
-    report::write_report(&mut out, &results, cli.format, cli.verbose)
+    Ok(if passed {
+        CliOutcome::Passed
+    } else {
+        CliOutcome::LintFailed
+    })
+}
+
+fn run_check_config(
+    explicit_config: Option<PathBuf>,
+    format: Format,
+    quiet: bool,
+    first_target: &Path,
+    out: &mut impl Write,
+) -> Result<CliOutcome> {
+    let loaded = resolve_config_path(explicit_config, first_target)
+        .map_err(|err| (None, err))
+        .and_then(|(config_path, _)| {
+            config::load_config(&config_path)
+                .map(|cfg| (config_path.clone(), cfg))
+                .map_err(|err| (Some(config_path), anyhow::Error::new(err)))
+        });
+
+    let (config_path, config) = match loaded {
+        Ok(pair) => pair,
+        Err((maybe_path, err)) => {
+            if !quiet && format == Format::Json {
+                let doc = serde_json::json!({
+                    "valid": false,
+                    "config": maybe_path.as_deref().map(display_rel_to_cwd),
+                    "error": format!("{err:#}").replace(": \n", ":\n"),
+                });
+                serde_json::to_writer_pretty(&mut *out, &doc)?;
+                writeln!(out)?;
+                return Ok(CliOutcome::AlreadyReportedError);
+            }
+            return Err(err);
+        }
+    };
+
+    let warnings = config::lint_config(&config);
+    if !quiet {
+        let shown = display_rel_to_cwd(&config_path);
+        match format {
+            Format::Human => {
+                let warn_note = match warnings.len() {
+                    0 => String::new(),
+                    1 => " (1 warning)".yellow().to_string(),
+                    n => format!(" ({n} warnings)").yellow().to_string(),
+                };
+                writeln!(out, "{} {} is valid{warn_note}", "✓".green(), shown.cyan())?;
+                for warning in &warnings {
+                    eprintln!("{} {warning}", "warning:".yellow().bold());
+                }
+            }
+            Format::Github => {
+                for warning in &warnings {
+                    writeln!(
+                        out,
+                        "::warning file={shown}::{}",
+                        report::escape_github_value(warning)
+                    )?;
+                }
+            }
+            Format::Json => {
+                let doc = serde_json::json!({
+                    "valid": true,
+                    "config": shown,
+                    "warnings": warnings,
+                });
+                serde_json::to_writer_pretty(&mut *out, &doc)?;
+                writeln!(out)?;
+            }
+        }
+    }
+    Ok(CliOutcome::Passed)
+}
+
+fn print_error(err: &anyhow::Error) {
+    let msg = format!("{err:#}").replace(": \n", ":\n");
+    match msg.split_once("\nhint: ") {
+        Some((head, hint)) => {
+            eprintln!("{} {head}", "error:".red().bold());
+            eprintln!("{} {hint}", "hint:".cyan().bold());
+        }
+        None => eprintln!("{} {msg}", "error:".red().bold()),
+    }
 }
 
 fn main() {
     match run() {
-        Ok(true) => {}
-        Ok(false) => std::process::exit(1),
+        Ok(CliOutcome::Passed) => {}
+        Ok(CliOutcome::LintFailed) => std::process::exit(1),
+        Ok(CliOutcome::AlreadyReportedError) => std::process::exit(2),
         Err(err) => {
-            eprintln!("Error: {err}");
-            std::process::exit(1);
+            print_error(&err);
+            std::process::exit(2);
         }
     }
 }

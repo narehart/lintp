@@ -30,6 +30,39 @@ pub fn parse_expression(input: &str) -> std::result::Result<Expression, crate::E
     parse_expression_impl(input).map_err(|e| crate::Error::Dsl(format!("{e:#}")))
 }
 
+/// Map Pest grammar rule names to readable descriptions for syntax errors.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn rename_rule(rule: &Rule) -> String {
+    match rule {
+        Rule::EOI => "end of expression",
+        Rule::top_level | Rule::expression | Rule::or_expr | Rule::and_expr | Rule::not_expr => {
+            "expression"
+        }
+        Rule::comparison_expr | Rule::add_expr | Rule::mul_expr | Rule::unary_expr => "value",
+        Rule::or_op => "'||'",
+        Rule::and_op => "'&&'",
+        Rule::not_op => "'!'",
+        Rule::comp_op => "comparison operator (==, !=, <, <=, >, >=)",
+        Rule::add_op => "'+' / '-'",
+        Rule::mul_op => "'*' / '/' / '%'",
+        Rule::minus_op => "'-'",
+        Rule::primary | Rule::index_expr | Rule::base_expr => "value or expression",
+        Rule::variable => "variable (e.g. $NAME)",
+        Rule::identifier => "identifier",
+        Rule::string_literal | Rule::inner_string | Rule::inner_single_string => "string literal",
+        Rule::template_expr | Rule::string_template => "string template (${...})",
+        Rule::escape_seq | Rule::regex_escape => "escape sequence",
+        Rule::integer_literal => "integer",
+        Rule::boolean_literal => "boolean (true or false)",
+        Rule::regex_literal | Rule::inner_regex => "regex literal (/pattern/)",
+        Rule::list_literal => "list ([...])",
+        Rule::function_call => "function call",
+        Rule::reference => "matcher name",
+        Rule::WHITESPACE | Rule::COMMENT => "whitespace",
+    }
+    .to_string()
+}
+
 /// Return a targeted hint when a Pest parse error lands on a common JS/TS
 /// muscle-memory mistake (`/pattern/i`, single `=`, `&`, or `|`).
 fn parse_error_hint(input: &str, location: &pest::error::InputLocation) -> &'static str {
@@ -42,16 +75,16 @@ fn parse_error_hint(input: &str, location: &pest::error::InputLocation) -> &'sta
         && input.as_bytes().get(pos - 1) == Some(&b'/')
         && rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
     {
-        return "\nHint: regex flags after '/' (like /pattern/i) are not supported; use inline flags like /(?i)pattern/";
+        return "\nhint: regex flags after '/' (like /pattern/i) are not supported; use inline flags like /(?i)pattern/";
     }
     if rest.starts_with('=') && !rest.starts_with("==") {
-        return "\nHint: use '==' for equality comparison, not '='";
+        return "\nhint: use '==' for equality comparison, not '='";
     }
     if rest.starts_with('&') && !rest.starts_with("&&") {
-        return "\nHint: use '&&' for logical AND, not '&'";
+        return "\nhint: use '&&' for logical AND, not '&'";
     }
     if rest.starts_with('|') && !rest.starts_with("||") {
-        return "\nHint: use '||' for logical OR, not '|'";
+        return "\nhint: use '||' for logical OR, not '|'";
     }
 
     ""
@@ -65,7 +98,8 @@ pub(crate) fn parse_expression_impl(input: &str) -> Result<Expression> {
     // Parse the input using Pest - use top_level to enforce EOI
     let pairs = DslParser::parse(Rule::top_level, input).map_err(|e| {
         let hint = parse_error_hint(input, &e.location);
-        anyhow::anyhow!("Failed to parse expression: {e}{hint}")
+        let friendly = e.renamed_rules(rename_rule);
+        anyhow::anyhow!("\n{friendly}{hint}")
     })?;
 
     // Get the first (and only) pair from the result

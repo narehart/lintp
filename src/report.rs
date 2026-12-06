@@ -111,43 +111,44 @@ pub fn write_report<W: Write>(
             for result in &listed {
                 match result {
                     LintResult::Success(path) => {
-                        writeln!(out, "{} {}", "✓".green(), path.display())?;
+                        writeln!(out, "{} {}", "✓".green(), display_path(path))?;
                     }
                     LintResult::Failure {
                         path,
                         rule,
                         message,
                     } => {
-                        let formatted_msg = match message.rsplit_once(" (failed: ") {
-                            Some((head, tail)) => {
-                                format!("{head}{}", format!(" (failed: {tail}").dimmed())
-                            }
-                            None => message.clone(),
-                        };
                         writeln!(
                             out,
-                            "{} {} - {} - {formatted_msg}",
+                            "{} {} {}  {}",
                             "✗".red(),
-                            path.display().to_string().cyan(),
-                            rule.dimmed(),
+                            display_path(path).cyan(),
+                            format!("({rule})").dimmed(),
+                            format_failure_message(message),
                         )?;
                     }
                 }
             }
-            let summary = if counts.failed == 0 {
-                format!(
-                    "All files and directories match the configured rules ({} checked).",
-                    counts.checked
-                )
-                .green()
+            if !listed.is_empty() {
+                writeln!(out)?;
+            }
+            if counts.checked == 0 {
+                writeln!(out, "{}", "⚠ 0 paths checked".yellow())?;
+            } else if counts.failed == 0 {
+                writeln!(
+                    out,
+                    "{}",
+                    format!("✓ {} checked, 0 failed", counts.checked).green()
+                )?;
             } else {
-                format!(
-                    "Some files or directories do not match the configured rules ({} of {} failed).",
-                    counts.failed, counts.checked
-                )
-                .red()
-            };
-            writeln!(out, "{summary}")?;
+                writeln!(
+                    out,
+                    "{}",
+                    format!("✗ {} of {} failed", counts.failed, counts.checked)
+                        .red()
+                        .bold()
+                )?;
+            }
         }
         Format::Json => {
             let report = JsonReport {
@@ -166,11 +167,7 @@ pub fn write_report<W: Write>(
                     message,
                 } = result
                 {
-                    let raw = forward_slashes(&path.display().to_string());
-                    let file = raw.strip_prefix("./").unwrap_or(&raw);
-                    let title = escape_github_value(&format!("lintp ({rule})"));
-                    let body = escape_github_value(message);
-                    writeln!(out, "::error file={file},title={title}::{body}")?;
+                    write_github_error(out, path, rule, message)?;
                 }
             }
         }
@@ -179,7 +176,41 @@ pub fn write_report<W: Write>(
     Ok(failed == 0)
 }
 
-fn escape_github_value(s: &str) -> String {
+fn display_path(path: &std::path::Path) -> String {
+    let raw = forward_slashes(&path.display().to_string());
+    raw.strip_prefix("./").unwrap_or(&raw).to_string()
+}
+
+/// Highlight `(e.g. ...)` rename hints and dim `(failed: ...)` breakdowns.
+fn format_failure_message(message: &str) -> String {
+    let (body, suggestion) = match message.rsplit_once(" (e.g. ") {
+        Some((head, tail)) => (head, Some(format!(" (e.g. {tail}"))),
+        None => (message, None),
+    };
+    let styled_body = match body.rsplit_once(" (failed: ") {
+        Some((head, tail)) => format!("{head}{}", format!(" (failed: {tail}").dimmed()),
+        None => body.to_string(),
+    };
+    match suggestion {
+        Some(sugg) => format!("{styled_body}{}", sugg.green()),
+        None => styled_body,
+    }
+}
+
+fn write_github_error<W: Write>(
+    out: &mut W,
+    path: &std::path::Path,
+    rule: &str,
+    message: &str,
+) -> Result<()> {
+    let file = display_path(path);
+    let title = escape_github_value(&format!("lintp ({rule})"));
+    let body = escape_github_value(message);
+    writeln!(out, "::error file={file},title={title}::{body}")?;
+    Ok(())
+}
+
+pub fn escape_github_value(s: &str) -> String {
     s.replace('%', "%25")
         .replace('\r', "%0D")
         .replace('\n', "%0A")
@@ -188,12 +219,14 @@ fn escape_github_value(s: &str) -> String {
 #[derive(Serialize)]
 struct JsonExplanation<'a> {
     path: String,
+    exists: bool,
     is_dir: bool,
     ignored_by: Option<&'a str>,
     matched_scope: Option<&'a str>,
     rule_key: Option<&'a str>,
     rule: Option<&'a str>,
     variables: Vec<(&'static str, &'a str)>,
+    suggestion: Option<&'a str>,
     result: Option<JsonResult<'a>>,
 }
 
@@ -213,6 +246,7 @@ pub fn write_explanation<W: Write>(
     if format == Format::Json {
         let doc = JsonExplanation {
             path: forward_slashes(&explanation.path.display().to_string()),
+            exists: explanation.exists,
             is_dir: explanation.is_dir,
             ignored_by: explanation.ignored_by.as_deref(),
             matched_scope: explanation.matched_scope.as_deref(),
@@ -223,6 +257,7 @@ pub fn write_explanation<W: Write>(
                 .iter()
                 .map(|(k, v)| (*k, v.as_str()))
                 .collect(),
+            suggestion: explanation.suggestion.as_deref(),
             result: explanation.result.as_ref().map(JsonResult::from),
         };
         serde_json::to_writer_pretty(&mut *out, &doc)?;
@@ -230,44 +265,92 @@ pub fn write_explanation<W: Write>(
         return Ok(passed);
     }
 
-    let kind = if explanation.is_dir {
-        "directory"
-    } else {
-        "file"
+    if format == Format::Github {
+        if let Some(LintResult::Failure {
+            path,
+            rule,
+            message,
+        }) = &explanation.result
+        {
+            write_github_error(out, path, rule, message)?;
+        }
+        return Ok(passed);
+    }
+
+    let kind = match (explanation.is_dir, explanation.exists) {
+        (true, true) => "directory",
+        (false, true) => "file",
+        (true, false) => "directory, does not exist",
+        (false, false) => "file, does not exist",
     };
-    writeln!(out, "Path: {} ({kind})", explanation.path.display())?;
+    let path_str = display_path(&explanation.path);
+    let kind_label = if explanation.exists {
+        format!("({kind})").dimmed()
+    } else {
+        format!("({kind})").yellow()
+    };
 
     if let Some(pattern) = &explanation.ignored_by {
         writeln!(
             out,
-            "Status: {} (matched ignore pattern '{pattern}')",
-            "ignored".yellow()
+            "{}  {} {kind_label}",
+            "⊘ ignored".yellow(),
+            path_str.cyan(),
+        )?;
+        writeln!(
+            out,
+            "  {} matched ignore pattern '{pattern}'",
+            "reason:".dimmed()
         )?;
         return Ok(true);
     }
 
+    match &explanation.result {
+        Some(LintResult::Success(_)) | None => {
+            writeln!(
+                out,
+                "{}  {} {kind_label}",
+                "✓ pass".green(),
+                path_str.cyan()
+            )?;
+        }
+        Some(LintResult::Failure { .. }) => {
+            writeln!(
+                out,
+                "{}  {} {kind_label}",
+                "✗ fail".red().bold(),
+                path_str.cyan()
+            )?;
+        }
+    }
+
     writeln!(
         out,
-        "Scope: {}",
+        "  {} {}",
+        "scope: ".dimmed(),
         explanation.matched_scope.as_deref().unwrap_or("<global>")
     )?;
     if let (Some(key), Some(expr)) = (&explanation.rule_key, &explanation.rule_expr) {
-        writeln!(out, "Rule key: {key}\nRule: {expr}")?;
+        writeln!(out, "  {} {key} -> {expr}", "rule:  ".dimmed())?;
     } else {
-        writeln!(out, "Rule: <none>")?;
+        writeln!(out, "  {} <none>", "rule:  ".dimmed())?;
+    }
+    if let Some(LintResult::Failure { message, .. }) = &explanation.result {
+        writeln!(
+            out,
+            "  {} {}",
+            "reason:".dimmed(),
+            format_failure_message(message)
+        )?;
     }
 
-    writeln!(out, "Variables:")?;
-    for (name, value) in &explanation.variables {
-        writeln!(out, "  ${name} = \"{value}\"")?;
-    }
-
-    match &explanation.result {
-        Some(LintResult::Success(_)) | None => writeln!(out, "Outcome: {} pass", "✓".green())?,
-        Some(LintResult::Failure { message, .. }) => {
-            writeln!(out, "Outcome: {} fail — {message}", "✗".red())?;
-        }
-    }
+    let vars = explanation
+        .variables
+        .iter()
+        .map(|(name, value)| format!("${name}=\"{value}\""))
+        .collect::<Vec<_>>()
+        .join("  ");
+    writeln!(out, "  {} {vars}", "vars:  ".dimmed())?;
 
     Ok(passed)
 }
@@ -284,7 +367,7 @@ mod tests {
             LintResult::Failure {
                 path: PathBuf::from("./src/badFile.js"),
                 rule: ".js".to_string(),
-                message: "Does not match rule: kebab-case".to_string(),
+                message: "expected kebab-case (e.g. bad-file.js)".to_string(),
             },
         ]
     }
@@ -303,31 +386,36 @@ mod tests {
 
         assert!(!success);
         assert!(!out.contains("good-file.js"), "got: {out}");
-        assert!(out.contains("✗ ./src/badFile.js - .js -"), "got: {out}");
+        assert!(
+            out.contains("✗ src/badFile.js (.js)  expected kebab-case (e.g. bad-file.js)"),
+            "got: {out}"
+        );
+        assert!(out.contains("✗ 1 of 2 failed"), "got: {out}");
     }
 
     #[test]
     fn human_output_lists_passing_paths_when_verbose() {
         let (out, _) = render(Format::Human, true, &mixed());
 
-        assert!(out.contains("✓ ./src/good-file.js"), "got: {out}");
-        assert!(out.contains("✗ ./src/badFile.js"), "got: {out}");
+        assert!(out.contains("✓ src/good-file.js"), "got: {out}");
+        assert!(out.contains("✗ src/badFile.js"), "got: {out}");
     }
 
     #[test]
-    fn a_clean_run_still_says_so() {
+    fn a_clean_run_still_says_so_and_empty_warns() {
         let clean = vec![LintResult::Success(PathBuf::from("./src/good-file.js"))];
         let (out, success) = render(Format::Human, false, &clean);
 
         assert!(success);
-        assert_eq!(
-            out,
-            "All files and directories match the configured rules (1 checked).\n"
-        );
+        assert_eq!(out, "✓ 1 checked, 0 failed\n");
+
+        let (empty_out, empty_ok) = render(Format::Human, false, &[]);
+        assert!(empty_ok);
+        assert_eq!(empty_out, "⚠ 0 paths checked\n");
     }
 
     #[test]
-    fn explanation_renders_human_and_json_for_pass_fail_and_ignored() {
+    fn explanation_renders_human_json_and_github_for_pass_fail_and_ignored() {
         use super::write_explanation;
         use lintp::lint::PathExplanation;
 
@@ -335,16 +423,18 @@ mod tests {
 
         let failing = PathExplanation {
             path: PathBuf::from("./src/BadFile.js"),
+            exists: false,
             is_dir: false,
             ignored_by: None,
             matched_scope: Some("src/*".to_string()),
             rule_key: Some(".js".to_string()),
             rule_expr: Some("kebab-case".to_string()),
             variables: vec![("NAME", "BadFile.js".to_string())],
+            suggestion: Some("bad-file.js".to_string()),
             result: Some(LintResult::Failure {
                 path: PathBuf::from("./src/BadFile.js"),
                 rule: ".js".to_string(),
-                message: "Does not match rule: kebab-case".to_string(),
+                message: "expected kebab-case (failed: kebab-case) (e.g. bad-file.js)".to_string(),
             }),
         };
 
@@ -352,27 +442,44 @@ mod tests {
         let ok = write_explanation(&mut human_out, &failing, Format::Human).unwrap();
         assert!(!ok);
         let human = String::from_utf8(human_out).unwrap();
-        assert!(human.contains("Scope: src/*"), "got: {human}");
-        assert!(human.contains("Rule key: .js"), "got: {human}");
-        assert!(human.contains("$NAME = \"BadFile.js\""), "got: {human}");
-        assert!(human.contains("fail"), "got: {human}");
+        assert!(
+            human.starts_with("✗ fail  src/BadFile.js (file, does not exist)"),
+            "got: {human}"
+        );
+        assert!(human.contains("scope:  src/*"), "got: {human}");
+        assert!(human.contains("rule:   .js -> kebab-case"), "got: {human}");
+        assert!(human.contains("$NAME=\"BadFile.js\""), "got: {human}");
+
+        let mut gh_out = Vec::new();
+        let ok = write_explanation(&mut gh_out, &failing, Format::Github).unwrap();
+        assert!(!ok);
+        assert!(
+            String::from_utf8(gh_out)
+                .unwrap()
+                .starts_with("::error file=src/BadFile.js,title=lintp (.js)::"),
+            "expected github error command"
+        );
 
         let mut json_out = Vec::new();
         let ok = write_explanation(&mut json_out, &failing, Format::Json).unwrap();
         assert!(!ok);
         let parsed: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+        assert_eq!(parsed["exists"], false);
         assert_eq!(parsed["matched_scope"], "src/*");
         assert_eq!(parsed["rule_key"], ".js");
+        assert_eq!(parsed["suggestion"], "bad-file.js");
         assert_eq!(parsed["result"]["status"], "failure");
 
         let ignored = PathExplanation {
             path: PathBuf::from("./node_modules/foo.js"),
+            exists: true,
             is_dir: false,
             ignored_by: Some("node_modules".to_string()),
             matched_scope: None,
             rule_key: None,
             rule_expr: None,
             variables: vec![],
+            suggestion: None,
             result: None,
         };
         let mut ign_out = Vec::new();
@@ -396,7 +503,10 @@ mod tests {
         assert_eq!(reported[0]["status"], "failure");
         assert_eq!(reported[0]["path"], "./src/badFile.js");
         assert_eq!(reported[0]["rule"], ".js");
-        assert_eq!(reported[0]["message"], "Does not match rule: kebab-case");
+        assert_eq!(
+            reported[0]["message"],
+            "expected kebab-case (e.g. bad-file.js)"
+        );
     }
 
     #[test]

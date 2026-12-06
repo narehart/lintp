@@ -53,6 +53,115 @@ pub fn builtin_matcher_names<'a>() -> impl Iterator<Item = &'a str> {
     BUILTIN_MATCHER_DEFS.iter().map(|(name, _)| *name)
 }
 
+/// Suggest a conforming filename when `basename` fails one of the built-in
+/// naming-convention matchers (`kebab-case`, `snake-case`, `camelCase`,
+/// `PascalCase`, `SCREAMING_SNAKE_CASE`, etc.). Returns `None` for dotfiles,
+/// non-case matchers, or inputs that cannot be converted into a valid name.
+#[must_use]
+pub fn suggest_case_rename(
+    basename: &str,
+    ext: &str,
+    is_dir: bool,
+    matcher_name: &str,
+) -> Option<String> {
+    if basename.is_empty() || basename.starts_with('.') {
+        return None;
+    }
+
+    let (_, pattern) = BUILTIN_MATCHER_DEFS
+        .iter()
+        .find(|(name, _)| *name == matcher_name)?;
+
+    let words = split_identifier_words(basename);
+    if words.is_empty() {
+        return None;
+    }
+
+    let capitalize = |w: &str| {
+        let mut chars = w.chars();
+        match chars.next() {
+            Some(first) => {
+                format!(
+                    "{}{}",
+                    first.to_ascii_uppercase(),
+                    chars.as_str().to_ascii_lowercase()
+                )
+            }
+            None => String::new(),
+        }
+    };
+
+    let suggested = match matcher_name {
+        "kebab-case" => words
+            .iter()
+            .map(|w| w.to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join("-"),
+        "snake-case" | "snake_case" => words
+            .iter()
+            .map(|w| w.to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join("_"),
+        "camel-case" | "camelCase" => words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                if i == 0 {
+                    w.to_ascii_lowercase()
+                } else {
+                    capitalize(w)
+                }
+            })
+            .collect::<String>(),
+        "pascal-case" | "PascalCase" => words.iter().map(|w| capitalize(w)).collect::<String>(),
+        "screaming-snake-case" | "SCREAMING_SNAKE_CASE" => words
+            .iter()
+            .map(|w| w.to_ascii_uppercase())
+            .collect::<Vec<_>>()
+            .join("_"),
+        _ => return None,
+    };
+
+    if suggested == basename || !Regex::new(pattern).is_ok_and(|re| re.is_match(&suggested)) {
+        return None;
+    }
+
+    if !is_dir && !ext.is_empty() {
+        Some(format!("{suggested}.{ext}"))
+    } else {
+        Some(suggested)
+    }
+}
+
+fn split_identifier_words(input: &str) -> Vec<String> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut words = Vec::new();
+    let mut current = String::new();
+
+    for (i, &c) in chars.iter().enumerate() {
+        if !c.is_ascii_alphanumeric() {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        let split_before = !current.is_empty()
+            && c.is_ascii_uppercase()
+            && (chars[i - 1].is_ascii_lowercase()
+                || chars[i - 1].is_ascii_digit()
+                || (chars[i - 1].is_ascii_uppercase()
+                    && chars.get(i + 1).is_some_and(char::is_ascii_lowercase)));
+        if split_before {
+            words.push(std::mem::take(&mut current));
+        }
+        current.push(c);
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
 /// A value produced while evaluating an expression.
 ///
 /// The DSL is dynamically typed: functions check the variants they were
