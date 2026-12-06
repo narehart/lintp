@@ -105,7 +105,7 @@ jobs:
         run: echo "version=$(awk -F'"' '/^rust-version/{print $2}' Cargo.toml)" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88 # master as of 2026-07-06
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master as of 2026-07-06
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
           targets: ${{ matrix.target }}
