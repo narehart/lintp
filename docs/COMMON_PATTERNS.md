@@ -6,6 +6,8 @@ This document defines reusable patterns that are used throughout the lintp docum
 
 ### Case Conventions
 
+`kebab-case`, `snake-case` / `snake_case`, `camel-case` / `camelCase`, `pascal-case` / `PascalCase`, and `screaming-snake-case` / `SCREAMING_SNAKE_CASE` are **built in** — you can reference them directly in rules without defining them under `custom-matchers:`. Their equivalent regexes are shown below if you want to customize or override them:
+
 ```yaml
 # kebab-case: lowercase with hyphens
 kebab-case: "matches($BASENAME, /^[a-z0-9]+(?:-[a-z0-9]+)*$/)"
@@ -18,6 +20,9 @@ camelCase: "matches($BASENAME, /^[a-z][a-zA-Z0-9]*$/)"
 
 # snake_case: lowercase with underscores
 snake_case: "matches($BASENAME, /^[a-z0-9]+(?:_[a-z0-9]+)*$/)"
+
+# SCREAMING_SNAKE_CASE: uppercase with underscores
+SCREAMING_SNAKE_CASE: "matches($BASENAME, /^[A-Z0-9]+(?:_[A-Z0-9]+)*$/)"
 ```
 
 ### File Type Patterns

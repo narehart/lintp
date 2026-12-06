@@ -18,10 +18,11 @@ The lintp DSL is a powerful expression language for defining file and directory 
 | `$PATH`     | Full file path                    | `"./src/components/Button.tsx"` |
 | `$PARENT`   | Parent directory path             | `"./src/components"`            |
 
-`$PATH` and `$PARENT` reflect however the CLI was invoked, not a fixed
-absolute form — running `lintp` against the default `.` directory (as the
-README's examples do) produces `./`-prefixed values like the ones above;
-passing an absolute directory argument produces absolute paths instead.
+Relative targets — whether walking `.`, linting `src/index.ts`, or running
+`lintp --explain .codex` — are normalized to `./`-prefixed paths relative to
+the project root so rules like `$PARENT == "."` and `contains($PATH, "/tests/")`
+evaluate identically everywhere. Passing an absolute directory argument
+produces absolute paths instead.
 
 `$EXT` and `$BASENAME` follow the same rule as Rust's `Path::file_stem` /
 `Path::extension`: a name that starts with a dot and has no other dot (like
@@ -94,15 +95,18 @@ rule: '$EXT == "js" || false'
 
 Regex literals are compiled with Rust's [`regex`](https://docs.rs/regex)
 crate, which guarantees linear-time matching by excluding backtracking
-features. Lookahead, lookbehind, and backreferences aren't supported —
-`matches($NAME, /^(?=x)/)` fails at evaluation time with:
+features. Lookahead, lookbehind, and backreferences aren't supported, and
+invalid regexes fail at config load time:
 
-```
-regex parse error:
+```text
+Invalid regex pattern /^(?=x)/ in rule '.js': regex parse error:
     ^(?=x)
      ^^^
 error: look-around, including look-ahead and look-behind, is not supported
 ```
+
+Regex flags after the closing slash (like `/pattern/i`) are not supported; use
+Rust's inline flag syntax instead (`/(?i)pattern/`).
 
 ```yaml
 # Basic regex
@@ -582,32 +586,49 @@ rule: 'valid-extension &&
        (has-test || is-test-file)'
 ```
 
+### Built-in Matchers
+
+Common naming-convention matchers are available in every rule without defining
+them under `custom-matchers:` (and can be overridden by defining a matcher with
+the same name):
+
+| Matcher                                        | Pattern                      |
+| ---------------------------------------------- | ---------------------------- |
+| `kebab-case`                                   | `^[a-z0-9]+(?:-[a-z0-9]+)*$` |
+| `snake-case`, `snake_case`                     | `^[a-z0-9]+(?:_[a-z0-9]+)*$` |
+| `camel-case`, `camelCase`                      | `^[a-z][a-zA-Z0-9]*$`        |
+| `pascal-case`, `PascalCase`                    | `^[A-Z][a-zA-Z0-9]*$`        |
+| `screaming-snake-case`, `SCREAMING_SNAKE_CASE` | `^[A-Z0-9]+(?:_[A-Z0-9]+)*$` |
+
+When a path fails one of these built-in case matchers, failure output includes
+a conforming rename hint (for example `(e.g. bad-file.js)`).
+
 ## Error Handling
 
 ### Common Expression Errors
 
 ```yaml
-# Type mismatch - NOT operator with non-boolean
+# Type mismatch - NOT operator with non-boolean (caught at evaluation time)
 rule: '!"string"'             # Error: NOT operator requires a boolean operand
 
-# Invalid function arguments
-rule: 'matches($NAME)'        # Error: matches() requires 2 arguments
+# Invalid function arguments (caught at config load time)
+rule: 'matches($NAME)'        # Error: matches() in rule '.js' requires 2 arguments, got 1
 
-# Unknown variable
-rule: '$UNKNOWN == "test"'    # Error: Unknown variable: UNKNOWN
+# Unknown variable (caught at config load time, with typo suggestions)
+rule: '$UNKNOWN == "test"'    # Error: Unknown variable '$UNKNOWN' in rule '.js' ...
 
-# Unknown function
-rule: 'unknown_func($NAME)'   # Error: Unknown function: unknown_func
+# Unknown function (caught at config load time, with typo suggestions)
+rule: 'unknown_func($NAME)'   # Error: Unknown function 'unknown_func()' in rule '.js'
 ```
 
-Not every error surfaces at the same time. Config loading eagerly parses
-every rule and every custom matcher and checks that all matcher references
-resolve, so a reference to a matcher that doesn't exist — a typo, usually —
-fails immediately with the offending rule and its location, before any
-file is linted. Function arity and argument-type errors (like the ones
-above) can only be caught by actually running the expression, so they
-surface the first time a file matching that rule is evaluated — if no file
-ever matches, a broken rule like `matches($NAME)` can sit unnoticed.
+Config loading eagerly parses and statically validates every rule and custom
+matcher before any file is walked: syntax errors, unknown matchers, unknown
+variables, unknown functions, wrong argument counts, invalid regex or glob
+literals, string lambdas, and `contains([list], item)` mistakes all fail
+immediately with the rule location and typo/syntax hints. Only dynamic runtime
+type mismatches (such as `!"string"`) surface during evaluation. Run
+`lintp --check-config` to validate your config and check for unused matchers
+without walking the filesystem.
 
 ### Best Practices
 

@@ -17,10 +17,8 @@ File-naming linters already exist — [ls-lint](https://ls-lint.org/) is a good 
 
 ```yaml title="lintp.yml — a relational rule"
 lintp:
-  custom-matchers:
-    pascal-case: "matches($BASENAME, /^[A-Z][a-zA-Z0-9]*$/)"
   config:
-    # every component is PascalCase and has a test file sitting next to it
+    # every component is PascalCase (built-in) and has a test file sitting next to it
     .tsx:
       rule: 'pascal-case && in("${$BASENAME}.test.tsx", siblings("*.test.tsx"))'
     # longest suffix wins: test files match .test.tsx, not the component rule
@@ -85,12 +83,13 @@ lintp:
     - dist
 ```
 
-Run it. Every file and directory is checked against the longest-matching suffix rule; failures name the exact condition that failed.
+Run it. Every file and directory is checked against the longest-matching suffix rule; failures pinpoint the exact condition that failed and suggest a conforming filename for built-in case rules.
 
 ```text title="shell — first run"
 $ lintp
-✗ ./src/badFile.js - .js - Does not match rule: kebab-case && js-file (failed: kebab-case)
-Some files or directories do not match the configured rules.
+✗ src/badFile.js (.js)  expected kebab-case && js-file (failed: kebab-case) (e.g. bad-file.js)
+
+✗ 1 of 12 failed
 ```
 
 Only failures are printed. Pass `--verbose` to see every path that was checked.
@@ -126,8 +125,6 @@ A key can group several suffixes with brace alternation — each expansion gets 
 
 ```yaml title="lintp.yml — grouped suffixes"
 lintp:
-  custom-matchers:
-    camelCase: "matches($BASENAME, /^[a-z][a-zA-Z0-9]*$/)"
   config:
     ".{png,jpg,jpeg,gif,webp,svg}":
       rule: "camelCase"
@@ -187,7 +184,7 @@ lintp:
 ```
 
 ```text title="shell — failure output"
-✗ ./src/badName.tsx - .tsx - Components must be PascalCase (see CONTRIBUTING.md)
+✗ src/badName.tsx (.tsx)  Components must be PascalCase (see CONTRIBUTING.md)
 ```
 
 ## DSL at a Glance <!-- site:skip -->
@@ -230,7 +227,7 @@ lintp --check-config           # validate config and report warnings without wal
 lintp --explain src/Button.tsx # inspect scope, rule, variables, and outcome for one path
 ```
 
-Exit code `0` when everything passes, `1` on any violation or configuration error — a one-line CI gate.
+Exit code `0` when everything passes, `1` on lint violations, and `2` on configuration, usage, or runtime errors — so CI can distinguish rule failures from broken configs.
 
 ### JSON output
 
@@ -247,15 +244,13 @@ given.
       "status": "failure",
       "path": "./src/badFile.js",
       "rule": ".js",
-      "message": "Does not match rule: kebab-case (failed: kebab-case)"
+      "message": "expected kebab-case (e.g. bad-file.js)"
     }
   ]
 }
 ```
 
-Paths use forward slashes on every platform. A configuration error still
-reports on stderr and exits `1`, leaving stdout empty rather than emitting a
-partial document. When a rule is a chain of `&&` conditions, the failing condition(s) are listed in the `(failed: …)` suffix so you don't have to bisect composed rules by hand.
+Paths use forward slashes on every platform. On normal lint runs, a configuration error reports on stderr and exits `2`, leaving stdout empty rather than emitting a partial document; with `--check-config --format json`, invalid configs emit `{ "valid": false, "config": "...", "error": "..." }` on stdout and exit `2`. When a rule is a chain of `&&` conditions, the failing condition(s) are listed in the `(failed: …)` suffix, and built-in case rules include an `(e.g. …)` rename hint.
 
 **Symlinks:** lintp does not follow symlinks. A symlinked directory's name IS checked against `.dir` rules, but its contents are not traversed.
 
@@ -271,23 +266,24 @@ partial document. When a rule is a chain of `&&` conditions, the failing conditi
 ## Troubleshooting <!-- note: common errors, debug tips -->
 
 ```text title="common errors — cause → fix"
-✗ No config file found
-  → create lintp.yml or pass --config path/to/config.yml
+✗ error: No config file found
+  → run `lintp --init` to create lintp.yml, or pass --config path/to/config.yml
 
-✗ Failed to parse config file: mapping values are not allowed in this context at line 3
+✗ error: Failed to parse config file: mapping values are not allowed in this context at line 3
   → quote DSL expressions:  rule: '$NAME == "test"'
 
-✗ Failed to parse rule: kebab-case && js file
-  → DSL syntax error; the matcher name is missing its hyphen
+✗ error: Failed to parse rule '.js': ...
+  hint: use '==' for equality comparison, not '='
+  → follow the caret and hint to fix the DSL syntax error
 
-✗ Unknown matcher 'keba-case' referenced by rule '.js'
-  → define the matcher under custom-matchers first (checked at startup)
+✗ error: Unknown matcher 'keba-case' referenced by rule '.js' — did you mean 'kebab-case'?
+  → fix the typo or define the matcher under custom-matchers (validated at startup)
 
-✗ Circular reference detected: rule-a
+✗ error: Circular reference detected for matcher: rule-a
   → matchers may not reference each other in a cycle
 ```
 
-Debugging a rule: run with `--verbose`, read the `(failed: …)` suffix first, and test expressions in isolation with a minimal single-rule config.
+Debugging a rule: run `lintp --explain <path>` to inspect the matched scope, rule, bound variables, and outcome for a single path (works even for paths that don't exist yet), or `lintp --check-config` to validate your config and spot unused matchers.
 
 ## Additional Resources <!-- site:skip -->
 
