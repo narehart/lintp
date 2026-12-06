@@ -19,11 +19,11 @@ updates:
           - minor
           - patch
     ignore:
-      # pest 2.9.6+ requires Rust 1.88 (above declared MSRV 1.85).
+      # pest 2.9.1+ pulls in pest_stack_guard/psm requiring Rust 1.88 (above declared MSRV 1.85).
       - dependency-name: "pest"
-        versions: [">= 2.9.6"]
+        versions: [">= 2.9.1"]
       - dependency-name: "pest_derive"
-        versions: [">= 2.9.6"]
+        versions: [">= 2.9.1"]
       # clap 4.6.8+ requires Rust > 1.86 (above declared MSRV 1.85).
       - dependency-name: "clap"
         versions: [">= 4.6.8"]
