@@ -378,11 +378,12 @@ $BASENAME[0] == "h" # First character of the basename
 
 #### `in(item, list)`
 
-Check if item exists in list.
+Check if item (string, integer, or boolean) exists in list.
 
 ```yaml
 in($EXT, ["js", "ts", "jsx", "tsx"])       # Extension allowlist
 in($BASENAME, ["index", "main", "app"])    # Basename allowlist
+in(count($BASENAME), [3, 4, 5])            # Integer membership
 in("test", siblings("*.js"))               # Check if file in siblings
 ```
 
@@ -623,12 +624,14 @@ rule: 'unknown_func($NAME)'   # Error: Unknown function 'unknown_func()' in rule
 
 Config loading eagerly parses and statically validates every rule and custom
 matcher before any file is walked: syntax errors, unknown matchers, unknown
-variables, unknown functions, wrong argument counts, invalid regex or glob
-literals, string lambdas, and `contains([list], item)` mistakes all fail
-immediately with the rule location and typo/syntax hints. Only dynamic runtime
-type mismatches (such as `!"string"`) surface during evaluation. Run
-`lintp --check-config` to validate your config and check for unused matchers
-without walking the filesystem.
+variables, unknown functions, wrong argument counts, negative or inverted
+`exists()` bounds (`min > max`), invalid regex or glob literals, string lambdas,
+and `contains([list], item)` mistakes all fail immediately with the rule
+location and typo/syntax hints. Only dynamic runtime type mismatches (such as
+`!"string"`) surface during evaluation, displaying the actual types and values
+produced. Run `lintp --check-config` (or `--check-config --strict`) to validate
+your config and detect unused matchers, redundant built-in overrides, or path
+scopes matching no existing files.
 
 ### Best Practices
 

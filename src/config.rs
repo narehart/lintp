@@ -593,7 +593,7 @@ fn format_suggestion<'a>(
 }
 
 /// Visit immediate child expressions of `expr`, short-circuiting on error.
-fn try_for_each_child(
+pub(crate) fn try_for_each_child(
     expr: &Expression,
     f: &mut impl FnMut(&Expression) -> Result<()>,
 ) -> Result<()> {
@@ -732,6 +732,33 @@ fn validate_expression(
                 }
                 return validate_expression(&args[1], location, matchers, true);
             }
+            if name == "exists" {
+                let bound = |expr: &Expression| match expr {
+                    Expression::IntegerLiteral(n) => Some(*n),
+                    Expression::UnaryOp {
+                        op: crate::dsl::ast::UnaryOperator::Minus,
+                        expr,
+                    } => match expr.as_ref() {
+                        Expression::IntegerLiteral(n) => Some(-n),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let min = args.get(1).and_then(bound);
+                let max = args.get(2).and_then(bound);
+                if let Some(v) = min.filter(|&v| v < 0).or_else(|| max.filter(|&v| v < 0)) {
+                    return Err(anyhow::anyhow!(
+                        "exists() in {location} requires non-negative bounds, got {v}"
+                    ));
+                }
+                if let (Some(lo), Some(hi)) = (min, max) {
+                    if lo > hi {
+                        return Err(anyhow::anyhow!(
+                            "exists() in {location} has min ({lo}) greater than max ({hi})"
+                        ));
+                    }
+                }
+            }
             if name == "matches" {
                 if let Expression::StringLiteral(pat) = &args[1] {
                     glob::Pattern::new(pat)
@@ -785,6 +812,84 @@ pub fn lint_config(config: &ParsedConfig) -> Vec<String> {
     unused.sort();
     for name in unused {
         warnings.push(format!("custom matcher '{name}' is defined but never used"));
+    }
+
+    let mut redundant: Vec<&String> = config
+        .parsed_matchers
+        .iter()
+        .filter(|(name, expr)| {
+            builtin_matcher(name).is_some_and(|builtin| expr.to_string() == builtin.to_string())
+        })
+        .map(|(name, _)| name)
+        .collect();
+    redundant.sort();
+    for name in redundant {
+        warnings.push(format!(
+            "custom matcher '{name}' duplicates the built-in matcher and can be removed"
+        ));
+    }
+
+    warnings
+}
+
+/// Like [`lint_config`], and additionally checks whether every path scope glob
+/// in `config:` matches at least one existing entry under `root` (respecting
+/// configured `ignore:` rules) so typos like `"src/componets/*"` surface.
+#[must_use]
+pub fn lint_config_in_dir(config: &ParsedConfig, root: &Path) -> Vec<String> {
+    let mut warnings = lint_config(config);
+    let path_rules = &config.raw.lintp.config.path_rules;
+    if path_rules.is_empty() || !root.is_dir() {
+        return warnings;
+    }
+
+    let ignores: Vec<(bool, glob::Pattern)> = config
+        .raw
+        .lintp
+        .ignore
+        .iter()
+        .filter_map(|raw| glob::Pattern::new(raw).ok().map(|p| (raw.contains('/'), p)))
+        .collect();
+    let scopes: Vec<(&str, glob::Pattern)> = path_rules
+        .keys()
+        .filter_map(|s| glob::Pattern::new(s).ok().map(|p| (s.as_str(), p)))
+        .collect();
+    let mut matched = HashSet::new();
+
+    for entry in walkdir::WalkDir::new(root)
+        .min_depth(1)
+        .into_iter()
+        .filter_entry(|e| {
+            let rel = e.path().strip_prefix(root).unwrap_or(e.path());
+            let name = rel.file_name().map(|n| n.to_string_lossy());
+            !ignores.iter().any(|(anchored, pat)| {
+                pat.matches_path(rel)
+                    || (!anchored && name.as_deref().is_some_and(|n| pat.matches(n)))
+            })
+        })
+        .flatten()
+    {
+        let rel = entry.path().strip_prefix(root).unwrap_or(entry.path());
+        for (raw, pat) in &scopes {
+            if !matched.contains(*raw) && pat.matches_path(rel) {
+                matched.insert(*raw);
+            }
+        }
+        if matched.len() == scopes.len() {
+            break;
+        }
+    }
+
+    let mut unmatched: Vec<&str> = scopes
+        .iter()
+        .map(|(raw, _)| *raw)
+        .filter(|raw| !matched.contains(*raw))
+        .collect();
+    unmatched.sort_unstable();
+    for scope in unmatched {
+        warnings.push(format!(
+            "path scope '{scope}' does not match any existing path"
+        ));
     }
 
     warnings

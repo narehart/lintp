@@ -215,16 +215,21 @@ The built-in functions (full documentation with examples in the [DSL Reference](
 lintp                          # lint cwd with ./lintp.yml (or lintp.yaml)
 lintp /path/to/project         # lint a specific directory (auto-discovers its config)
 lintp src/a.ts src/b.ts        # lint specific files (great for lint-staged / pre-commit)
-lintp --init                   # generate a starter lintp.yml for the current repo
+lintp --staged                 # lint only files staged in git
+lintp --diff origin/main       # lint only files changed since a git ref
+lintp --init                   # generate a starter lintp.yml (or pass --config <FILE>)
 lintp --config custom.yml      # custom config file
-lintp --verbose                # also list every file that passed
+lintp --verbose                # also list passing files and elapsed timing
 lintp --quiet                  # exit code only, no stdout
+lintp --max-errors 20          # cap printed failures in human output
 lintp --format json            # machine-readable output
 lintp --format github          # GitHub Actions PR diff annotations (::error ...)
 lintp --color always           # control ANSI colors (auto | always | never)
 lintp --respect-gitignore      # also exclude paths matched by .gitignore
 lintp --check-config           # validate config and report warnings without walking
-lintp --explain src/Button.tsx # inspect scope, rule, variables, and outcome for one path
+lintp --check-config --strict  # fail (exit 2) if config validation emits any warnings
+lintp --explain src/Button.tsx # inspect scope, rule, custom matchers, variables, and outcome
+lintp --completions zsh        # print shell completion script (bash | zsh | fish | powershell)
 ```
 
 Exit code `0` when everything passes, `1` on lint violations, and `2` on configuration, usage, or runtime errors — so CI can distinguish rule failures from broken configs.

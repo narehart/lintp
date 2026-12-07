@@ -95,9 +95,30 @@ fn equality_works_across_value_kinds() -> Result<()> {
 
 #[test]
 fn boolean_operators_reject_non_boolean_operands() {
-    assert!(eval_err("$NUM && $FLAG").contains("AND operator requires boolean"));
-    assert!(eval_err("$NUM || $FLAG").contains("OR operator requires boolean"));
-    assert!(eval_err("!$NUM").contains("NOT operator requires a boolean"));
+    let and_err = eval_err("$NUM && $FLAG");
+    assert!(
+        and_err.contains("AND operator requires boolean") && and_err.contains("integer 5"),
+        "got: {and_err}"
+    );
+    let or_err = eval_err("$NUM || $FLAG");
+    assert!(
+        or_err.contains("OR operator requires boolean") && or_err.contains("boolean true"),
+        "got: {or_err}"
+    );
+    let not_err = eval_err("!$NUM");
+    assert!(
+        not_err.contains("NOT operator requires a boolean") && not_err.contains("integer 5"),
+        "got: {not_err}"
+    );
+}
+
+#[test]
+fn in_function_supports_strings_integers_and_booleans() -> Result<()> {
+    assert!(is_true(&eval("in(5, [1, 5, 9])")?));
+    assert!(!is_true(&eval("in(2, [1, 5, 9])")?));
+    assert!(is_true(&eval("in(true, [false, true])")?));
+    assert!(is_true(&eval("in($NAME, [\"alpha\", \"beta\"])")?));
+    Ok(())
 }
 
 #[test]
