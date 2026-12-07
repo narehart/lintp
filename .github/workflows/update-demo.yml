@@ -1,0 +1,87 @@
+name: Update Demo GIF
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "src/main.rs"
+      - "src/report.rs"
+      - "src/lint.rs"
+      - "scripts/demo.tape"
+      - "scripts/record-demo.sh"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: update-demo
+  cancel-in-progress: true
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate app token
+        id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Prepare demo fixture
+        run: LINTP_BIN=./target/release/lintp ./scripts/record-demo.sh --setup
+
+      - name: Record demo.gif
+        uses: charmbracelet/vhs-action@0aaf74bab0f8f2acdeb31659800925cce8923073 # v3.0.0
+        with:
+          path: scripts/demo.tape
+
+      - name: Verify file size limit
+        run: ./scripts/check-file-size.sh
+
+      - name: Open or update PR if demo.gif changed
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          if git diff --quiet docs/assets/demo.gif; then
+            echo "docs/assets/demo.gif is unchanged."
+            exit 0
+          fi
+
+          BRANCH="chore/update-demo-gif"
+          git config user.name "lintp-release-bot[bot]"
+          git config user.email "lintp-release-bot[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add docs/assets/demo.gif
+          git commit -m "docs: refresh demo gif"
+          git push --force-with-lease origin "$BRANCH"
+
+          EXISTING=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // ""')
+          if [ -z "$EXISTING" ]; then
+            gh pr create \
+              --base main \
+              --head "$BRANCH" \
+              --title "docs: refresh demo gif" \
+              --body "Automatically re-recorded \`docs/assets/demo.gif\` from \`scripts/demo.tape\` after CLI output changes on \`main\`."
+          else
+            echo "Updated existing PR #$EXISTING."
+          fi

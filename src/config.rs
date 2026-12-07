@@ -537,6 +537,16 @@ const BUILTIN_FUNCTION_ARITIES: &[(&str, usize, usize)] = &[
     ("count", 1, 1),
 ];
 
+/// Names of all built-in file variables (`NAME`, `BASENAME`, `EXT`, `PATH`, `PARENT`).
+pub fn builtin_var_names() -> impl Iterator<Item = &'static str> {
+    BUILTIN_VARS.iter().copied()
+}
+
+/// Names of all built-in DSL functions (`matches`, `in`, `siblings`, etc.).
+pub fn builtin_function_names() -> impl Iterator<Item = &'static str> {
+    BUILTIN_FUNCTION_ARITIES.iter().map(|(name, _, _)| *name)
+}
+
 /// Compute Levenshtein edit distance between two strings for typo suggestions.
 fn edit_distance(a: &str, b: &str) -> usize {
     let b_chars: Vec<char> = b.chars().collect();

@@ -19,7 +19,7 @@ lintp:
 
     # explicit allowlists — a new root file or directory is a deliberate
     # decision, so it must be added here to pass
-    allowed-root-md: 'in($BASENAME, ["README", "CHANGELOG", "CONTRIBUTING"])'
+    allowed-root-md: 'in($BASENAME, ["README", "CHANGELOG", "CONTRIBUTING", "AGENTS"])'
     allowed-root-json: 'in($NAME, ["package.json", "package-lock.json", "tsconfig.json", "tsconfig.build.json", "release-please-config.json", ".release-please-manifest.json"])'
     allowed-root-plain: 'in($NAME, ["LICENSE", ".gitignore", ".gitattributes", ".prettierignore", ".prettierrc", ".editorconfig", ".tool-versions"])'
     allowed-root-dir: 'in($BASENAME, ["src", "tests", "scripts", "docs", "benches", "bin"])'
@@ -47,7 +47,7 @@ lintp:
       message: "The only .mjs file is eslint's root config"
     .md:
       rule: "(root && allowed-root-md) || (in-docs && upper-snake)"
-      message: "Markdown is either a root meta file (README, CHANGELOG, CONTRIBUTING) or an UPPER_SNAKE doc in docs/"
+      message: "Markdown is either a root meta file (README, CHANGELOG, CONTRIBUTING, AGENTS) or an UPPER_SNAKE doc in docs/"
     .html:
       rule: "kebab-case && in-docs"
       message: "Site pages are kebab-case and live in docs/ — they become the public URLs"

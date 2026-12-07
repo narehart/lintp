@@ -124,9 +124,10 @@ To preview changes for sign-off before merging:
 ```bash
 npm run docs:build     # renders everything into _site/ (gitignored)
 npm run docs:preview   # serves it at http://localhost:8931
+npm run demo:record    # re-records docs/assets/demo.gif via VHS
 ```
 
-The site deploys automatically on merge to `main` when docs sources change.
+Doc drift is enforced in `tests/docs_sync_tests.rs` (run as part of `cargo test`), which checks CLI flags, built-in matchers/variables/functions, documented YAML configs, `docs/lintp.schema.json`, and CLI output/exit codes against the compiled binary. The site deploys automatically on merge to `main` when docs sources change, and `.github/workflows/update-demo.yml` opens a PR to refresh `docs/assets/demo.gif` whenever CLI output changes on `main`.
 
 ## Release Process
 
