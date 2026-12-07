@@ -37,6 +37,7 @@
     "lint:fix:rust": "wireit",
     "docs:build": "wireit",
     "docs:preview": "python3 -m http.server 8931 -d _site",
+    "demo:record": "./scripts/record-demo.sh",
     "prepare": "husky",
     "commit": "cz"
   },
