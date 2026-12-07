@@ -1,5 +1,7 @@
 lintp:
   custom-matchers:
+    snake-case: "matches($BASENAME, /^[a-z0-9]+(?:_[a-z0-9]+)*$/)"
+    kebab-case: "matches($BASENAME, /^[a-z0-9]+(?:-[a-z0-9]+)*$/)"
     upper-snake: "matches($BASENAME, /^[A-Z0-9]+(?:_[A-Z0-9]+)*$/)"
     kebab-test: 'matches($BASENAME, /^[a-z0-9]+(?:-[a-z0-9]+)*\.test$/)'
 
