@@ -10,6 +10,18 @@ use lintp::lint::{LintResult, PathExplanation};
 use lintp::util::forward_slashes;
 use serde::Serialize;
 use std::io::Write;
+use std::time::Duration;
+
+/// Options controlling how [`write_report`] renders results.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct ReportOptions {
+    /// Include passing paths alongside failures and append elapsed timing.
+    pub verbose: bool,
+    /// Cap the number of failures printed in human output (still counts all).
+    pub max_errors: Option<usize>,
+    /// Elapsed wall-clock time of the lint run, displayed when `verbose` is true.
+    pub elapsed: Option<Duration>,
+}
 
 /// How results are rendered.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -86,7 +98,7 @@ pub fn write_report<W: Write>(
     out: &mut W,
     results: &[LintResult],
     format: Format,
-    verbose: bool,
+    opts: ReportOptions,
 ) -> Result<bool> {
     let failed = results
         .iter()
@@ -97,7 +109,7 @@ pub fn write_report<W: Write>(
     // format re-deriving it and drifting apart.
     let listed: Vec<&LintResult> = results
         .iter()
-        .filter(|r| verbose || matches!(r, LintResult::Failure { .. }))
+        .filter(|r| opts.verbose || matches!(r, LintResult::Failure { .. }))
         .collect();
 
     let counts = Summary {
@@ -108,16 +120,22 @@ pub fn write_report<W: Write>(
 
     match format {
         Format::Human => {
+            let mut shown_failures = 0usize;
+            let mut printed_any = false;
             for result in &listed {
                 match result {
                     LintResult::Success(path) => {
                         writeln!(out, "{} {}", "✓".green(), display_path(path))?;
+                        printed_any = true;
                     }
                     LintResult::Failure {
                         path,
                         rule,
                         message,
                     } => {
+                        if opts.max_errors.is_some_and(|limit| shown_failures >= limit) {
+                            continue;
+                        }
                         writeln!(
                             out,
                             "{} {} {}  {}",
@@ -126,25 +144,47 @@ pub fn write_report<W: Write>(
                             format!("({rule})").dimmed(),
                             format_failure_message(message),
                         )?;
+                        shown_failures += 1;
+                        printed_any = true;
                     }
                 }
             }
-            if !listed.is_empty() {
+            let omitted = counts.failed.saturating_sub(shown_failures);
+            if omitted > 0 {
+                writeln!(
+                    out,
+                    "{}",
+                    format!(
+                        "… and {omitted} more failure{}",
+                        if omitted == 1 { "" } else { "s" }
+                    )
+                    .dimmed()
+                )?;
+                printed_any = true;
+            }
+            if printed_any {
                 writeln!(out)?;
             }
+            let timing = if opts.verbose {
+                opts.elapsed
+                    .map(|d| format!(" in {}", format_duration(d)))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             if counts.checked == 0 {
                 writeln!(out, "{}", "⚠ 0 paths checked".yellow())?;
             } else if counts.failed == 0 {
                 writeln!(
                     out,
                     "{}",
-                    format!("✓ {} checked, 0 failed", counts.checked).green()
+                    format!("✓ {} checked, 0 failed{timing}", counts.checked).green()
                 )?;
             } else {
                 writeln!(
                     out,
                     "{}",
-                    format!("✗ {} of {} failed", counts.failed, counts.checked)
+                    format!("✗ {} of {} failed{timing}", counts.failed, counts.checked)
                         .red()
                         .bold()
                 )?;
@@ -174,6 +214,14 @@ pub fn write_report<W: Write>(
     }
 
     Ok(failed == 0)
+}
+
+fn format_duration(d: Duration) -> String {
+    if d.as_secs() >= 1 {
+        format!("{:.2}s", d.as_secs_f64())
+    } else {
+        format!("{}ms", d.as_millis())
+    }
 }
 
 fn display_path(path: &std::path::Path) -> String {
@@ -217,6 +265,13 @@ pub fn escape_github_value(s: &str) -> String {
 }
 
 #[derive(Serialize)]
+struct JsonMatcherTrace<'a> {
+    name: &'a str,
+    expr: &'a str,
+    matched: bool,
+}
+
+#[derive(Serialize)]
 struct JsonExplanation<'a> {
     path: String,
     exists: bool,
@@ -226,6 +281,7 @@ struct JsonExplanation<'a> {
     rule_key: Option<&'a str>,
     rule: Option<&'a str>,
     variables: Vec<(&'static str, &'a str)>,
+    matchers: Vec<JsonMatcherTrace<'a>>,
     suggestion: Option<&'a str>,
     result: Option<JsonResult<'a>>,
 }
@@ -256,6 +312,15 @@ pub fn write_explanation<W: Write>(
                 .variables
                 .iter()
                 .map(|(k, v)| (*k, v.as_str()))
+                .collect(),
+            matchers: explanation
+                .matcher_traces
+                .iter()
+                .map(|m| JsonMatcherTrace {
+                    name: &m.name,
+                    expr: &m.expr,
+                    matched: m.matched,
+                })
                 .collect(),
             suggestion: explanation.suggestion.as_deref(),
             result: explanation.result.as_ref().map(JsonResult::from),
@@ -344,6 +409,30 @@ pub fn write_explanation<W: Write>(
         )?;
     }
 
+    if !explanation.matcher_traces.is_empty() {
+        writeln!(out, "  {}", "matchers:".dimmed())?;
+        let width = explanation
+            .matcher_traces
+            .iter()
+            .map(|m| m.name.len())
+            .max()
+            .unwrap_or(0);
+        for trace in &explanation.matcher_traces {
+            let status = if trace.matched {
+                "true ".green()
+            } else {
+                "false".yellow()
+            };
+            writeln!(
+                out,
+                "    {:<width$} = {}  {}",
+                trace.name,
+                status,
+                format!("({})", trace.expr).dimmed()
+            )?;
+        }
+    }
+
     let vars = explanation
         .variables
         .iter()
@@ -357,9 +446,10 @@ pub fn write_explanation<W: Write>(
 
 #[cfg(test)]
 mod tests {
-    use super::{write_report, Format};
-    use lintp::lint::LintResult;
+    use super::{write_report, Format, ReportOptions};
+    use lintp::lint::{LintResult, MatcherTrace};
     use std::path::PathBuf;
+    use std::time::Duration;
 
     fn mixed() -> Vec<LintResult> {
         vec![
@@ -373,11 +463,64 @@ mod tests {
     }
 
     fn render(format: Format, verbose: bool, results: &[LintResult]) -> (String, bool) {
+        render_with(
+            format,
+            ReportOptions {
+                verbose,
+                max_errors: None,
+                elapsed: None,
+            },
+            results,
+        )
+    }
+
+    fn render_with(format: Format, opts: ReportOptions, results: &[LintResult]) -> (String, bool) {
         colored::control::set_override(false);
         let mut out = Vec::new();
-        let success = write_report(&mut out, results, format, verbose).expect("writing to a Vec");
+        let success = write_report(&mut out, results, format, opts).expect("writing to a Vec");
 
         (String::from_utf8(out).expect("valid utf8"), success)
+    }
+
+    #[test]
+    fn max_errors_caps_human_output_and_verbose_shows_timing() {
+        let two_fails = vec![
+            LintResult::Failure {
+                path: PathBuf::from("src/One.js"),
+                rule: ".js".to_string(),
+                message: "expected kebab-case".to_string(),
+            },
+            LintResult::Failure {
+                path: PathBuf::from("src/Two.js"),
+                rule: ".js".to_string(),
+                message: "expected kebab-case".to_string(),
+            },
+        ];
+        let (out, ok) = render_with(
+            Format::Human,
+            ReportOptions {
+                verbose: true,
+                max_errors: Some(1),
+                elapsed: Some(Duration::from_millis(12)),
+            },
+            &two_fails,
+        );
+        assert!(!ok);
+        assert!(out.contains("src/One.js"), "got: {out}");
+        assert!(!out.contains("src/Two.js"), "got: {out}");
+        assert!(out.contains("… and 1 more failure\n"), "got: {out}");
+        assert!(out.contains("✗ 2 of 2 failed in 12ms"), "got: {out}");
+
+        let (sec_out, _) = render_with(
+            Format::Human,
+            ReportOptions {
+                verbose: true,
+                max_errors: None,
+                elapsed: Some(Duration::from_millis(1250)),
+            },
+            &[LintResult::Success(PathBuf::from("src/ok.js"))],
+        );
+        assert!(sec_out.contains("in 1.25s"), "got: {sec_out}");
     }
 
     #[test]
@@ -430,6 +573,11 @@ mod tests {
             rule_key: Some(".js".to_string()),
             rule_expr: Some("kebab-case".to_string()),
             variables: vec![("NAME", "BadFile.js".to_string())],
+            matcher_traces: vec![MatcherTrace {
+                name: "in-src".to_string(),
+                expr: "contains($PATH, \"/src/\")".to_string(),
+                matched: true,
+            }],
             suggestion: Some("bad-file.js".to_string()),
             result: Some(LintResult::Failure {
                 path: PathBuf::from("./src/BadFile.js"),
@@ -479,6 +627,7 @@ mod tests {
             rule_key: None,
             rule_expr: None,
             variables: vec![],
+            matcher_traces: vec![],
             suggestion: None,
             result: None,
         };

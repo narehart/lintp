@@ -70,6 +70,7 @@ too_many_lines = "allow"
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4.0", features = ["derive"] }
+clap_complete = "4.5"
 pest = "2.5"
 pest_derive = "2.5"
 glob = "0.3"

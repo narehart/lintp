@@ -203,6 +203,14 @@ fn resolve_fs_match(base: &Path, pattern: &str, context: &EvalContext) -> Result
     Ok(FsMatch::MultiGlob(glob_paths(&glob_pattern, context)?))
 }
 
+/// Resolve the directory containing `path`, falling back to `.` when `path` is
+/// a bare filename (where `Path::parent()` returns `Some("")`, not `None`).
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
 /// Flatten an internal anyhow error into the crate's public error type, which
 /// is all the two public entry points do beyond delegating.
 fn into_dsl_error(result: Result<Value>) -> std::result::Result<Value, crate::Error> {
@@ -290,13 +298,9 @@ pub(crate) fn call_function_impl(
         "in" => binary_function(
             name,
             args,
-            "in() requires string and list arguments",
-            |needle, haystack| match (needle, haystack) {
-                (Value::String(s), Value::List(items)) => {
-                    Some(Ok(Value::Boolean(items.iter().any(
-                        |item| matches!(item, Value::String(candidate) if candidate == s),
-                    ))))
-                }
+            "in() second argument must be a list",
+            |needle, haystack| match haystack {
+                Value::List(items) => Some(Ok(Value::Boolean(items.contains(needle)))),
                 _ => None,
             },
         ),
@@ -341,11 +345,7 @@ pub(crate) fn call_function_impl(
                 "siblings" => {
                     expect_args(name, args, 1)?;
                     (
-                        context
-                            .path
-                            .parent()
-                            .unwrap_or(Path::new("."))
-                            .to_path_buf(),
+                        parent_dir(context.path).to_path_buf(),
                         string_arg(args, 0, "siblings() argument must be a string pattern")?,
                     )
                 }
@@ -434,7 +434,7 @@ fn exists_function(args: &[Value], context: &EvalContext) -> Result<Value> {
     let parent = if context.path_is_dir() {
         context.path
     } else {
-        context.path.parent().unwrap_or(Path::new("."))
+        parent_dir(context.path)
     };
 
     let count = match resolve_fs_match(parent, pattern, context)? {

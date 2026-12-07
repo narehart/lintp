@@ -37,6 +37,19 @@ pub enum LintResult {
     },
 }
 
+/// Evaluated status of a named custom matcher referenced by a rule,
+/// surfaced by `lintp --explain <PATH>`.
+#[must_use]
+#[derive(Debug, Clone)]
+pub struct MatcherTrace {
+    /// Custom matcher name as written in `custom-matchers:`.
+    pub name: String,
+    /// Raw DSL expression defining this matcher.
+    pub expr: String,
+    /// Whether the matcher evaluated to `true` for the explained path.
+    pub matched: bool,
+}
+
 /// Detailed diagnostic explaining how a single path is resolved and evaluated
 /// against a [`ParsedConfig`], used by `lintp --explain <PATH>`.
 #[must_use]
@@ -58,6 +71,8 @@ pub struct PathExplanation {
     pub rule_expr: Option<String>,
     /// Built-in variable values visible to the rule (`NAME`, `BASENAME`, `EXT`, `PATH`, `PARENT`).
     pub variables: Vec<(&'static str, String)>,
+    /// Evaluated custom matchers referenced by the winning rule.
+    pub matcher_traces: Vec<MatcherTrace>,
     /// Concrete rename suggestion when a built-in case matcher failed.
     pub suggestion: Option<String>,
     /// The final lint outcome (when not ignored).
@@ -413,6 +428,7 @@ pub fn explain_path_with_gitignore(
             rule_key: None,
             rule_expr: None,
             variables,
+            matcher_traces: Vec::new(),
             suggestion: None,
             result: None,
         });
@@ -426,9 +442,9 @@ pub fn explain_path_with_gitignore(
         &compiled.path_rules,
     );
 
-    let (matched_scope, rule_key, rule_expr, suggestion, result) =
+    let (matched_scope, rule_key, rule_expr, matcher_traces, suggestion, result) =
         if let Some((scope, key, entry)) = matched {
-            let (eval_result, suggestion) = evaluate_rule_entry(
+            let (eval_result, suggestion, traces) = evaluate_rule_entry(
                 target,
                 &eval_path,
                 &name,
@@ -436,7 +452,8 @@ pub fn explain_path_with_gitignore(
                 root,
                 key,
                 entry,
-                &config.parsed_matchers,
+                config,
+                true,
                 &mut caches,
             )
             .map_err(|e| crate::Error::Dsl(format!("{e:#}")))?;
@@ -445,6 +462,7 @@ pub fn explain_path_with_gitignore(
                 scope.map(ToString::to_string),
                 Some(key.to_string()),
                 Some(entry.rule.clone()),
+                traces,
                 suggestion,
                 Some(eval_result),
             )
@@ -453,6 +471,7 @@ pub fn explain_path_with_gitignore(
                 None,
                 None,
                 None,
+                Vec::new(),
                 None,
                 Some(LintResult::Success(target.to_path_buf())),
             )
@@ -467,6 +486,7 @@ pub fn explain_path_with_gitignore(
         rule_key,
         rule_expr,
         variables,
+        matcher_traces,
         suggestion,
         result,
     })
@@ -626,17 +646,9 @@ fn check_single_path(
     };
 
     evaluate_rule_entry(
-        path,
-        eval_path,
-        name,
-        is_dir,
-        root_dir,
-        rule_key,
-        entry,
-        &config.parsed_matchers,
-        caches,
+        path, eval_path, name, is_dir, root_dir, rule_key, entry, config, false, caches,
     )
-    .map(|(result, _)| result)
+    .map(|(result, _, _)| result)
     .map_err(|e| crate::Error::Dsl(format!("{e:#}")))
 }
 
@@ -684,9 +696,10 @@ fn evaluate_rule_entry(
     root_dir: &Path,
     rule_key: &str,
     entry: &RuleEntry,
-    custom_matchers: &HashMap<String, Expression>,
+    config: &ParsedConfig,
+    collect_traces: bool,
     caches: &mut LintCaches,
-) -> Result<(LintResult, Option<String>)> {
+) -> Result<(LintResult, Option<String>, Vec<MatcherTrace>)> {
     let extracted = ExtractedVars::from_path(eval_path);
     let rule_str = &entry.rule;
     caches.ensure_rule_parsed(rule_str)?;
@@ -703,7 +716,7 @@ fn evaluate_rule_entry(
         path,
         is_dir: Some(is_dir),
         root_dir: Some(root_dir),
-        custom_matchers,
+        custom_matchers: &config.parsed_matchers,
         item_context: None,
         fs_cache: Some(&caches.fs),
         dir_cache: Some(&caches.dirs),
@@ -714,8 +727,14 @@ fn evaluate_rule_entry(
     let value = evaluate_impl(rule_expr, &context)
         .with_context(|| format!("Error evaluating rule '{rule_key}' on '{}'", path.display()))?;
 
+    let traces = if collect_traces {
+        collect_matcher_traces(rule_expr, config, &context)
+    } else {
+        Vec::new()
+    };
+
     match value {
-        Value::Boolean(true) => Ok((LintResult::Success(path.to_path_buf()), None)),
+        Value::Boolean(true) => Ok((LintResult::Success(path.to_path_buf()), None, traces)),
         Value::Boolean(false) => {
             let mut message = match &entry.message {
                 Some(custom) => custom.clone(),
@@ -742,17 +761,65 @@ fn evaluate_rule_entry(
                     message,
                 },
                 suggestion,
+                traces,
             ))
         }
-        _ => Ok((
+        other => Ok((
             LintResult::Failure {
                 path: path.to_path_buf(),
                 rule: rule_key.to_string(),
-                message: format!("Rule did not evaluate to a boolean: {rule_str}"),
+                message: format!(
+                    "Rule did not evaluate to a boolean (got {}): {rule_str}",
+                    other.describe()
+                ),
             },
             None,
+            traces,
         )),
     }
+}
+
+/// Evaluate each custom matcher referenced by `rule_expr` (in encounter order)
+/// so `--explain` can show what every named matcher expanded to and returned.
+fn collect_matcher_traces(
+    rule_expr: &Expression,
+    config: &ParsedConfig,
+    context: &EvalContext,
+) -> Vec<MatcherTrace> {
+    fn walk(
+        expr: &Expression,
+        config: &ParsedConfig,
+        context: &EvalContext,
+        seen: &mut std::collections::HashSet<String>,
+        out: &mut Vec<MatcherTrace>,
+    ) {
+        if let Expression::Reference(name) = expr {
+            if let (Some(raw), Some(parsed)) = (
+                config.raw.lintp.custom_matchers.get(name),
+                config.parsed_matchers.get(name),
+            ) {
+                if seen.insert(name.clone()) {
+                    let matched =
+                        matches!(evaluate_impl(parsed, context), Ok(Value::Boolean(true)));
+                    out.push(MatcherTrace {
+                        name: name.clone(),
+                        expr: raw.clone(),
+                        matched,
+                    });
+                    walk(parsed, config, context, seen, out);
+                }
+            }
+        }
+        let _ = crate::config::try_for_each_child(expr, &mut |child| {
+            walk(child, config, context, seen, out);
+            Ok(())
+        });
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    walk(rule_expr, config, context, &mut seen, &mut out);
+    out
 }
 
 /// When a rule is a chain of `&&` conjuncts (including when wrapped in a single

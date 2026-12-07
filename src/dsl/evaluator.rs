@@ -180,6 +180,19 @@ pub enum Value {
     List(Vec<Value>),
 }
 
+impl Value {
+    /// Human-readable type + value summary for runtime DSL diagnostics.
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            Value::String(s) => format!("string \"{s}\""),
+            Value::Integer(i) => format!("integer {i}"),
+            Value::Boolean(b) => format!("boolean {b}"),
+            Value::Regex(r) => format!("regex /{}/", r.as_str()),
+            Value::List(items) => format!("list ({} items)", items.len()),
+        }
+    }
+}
+
 impl std::fmt::Display for Value {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -357,6 +370,25 @@ pub fn evaluate(
     evaluate_impl(expr, &internal).map_err(|e| crate::Error::Dsl(format!("{e:#}")))
 }
 
+/// Compare two integers or two strings with `predicate`, reporting the actual
+/// operand types and values when types don't match.
+fn compare_ordered(
+    op_name: &str,
+    left: &Value,
+    right: &Value,
+    predicate: fn(std::cmp::Ordering) -> bool,
+) -> Result<Value> {
+    match (left, right) {
+        (Value::Integer(l), Value::Integer(r)) => Ok(Value::Boolean(predicate(l.cmp(r)))),
+        (Value::String(l), Value::String(r)) => Ok(Value::Boolean(predicate(l.cmp(r)))),
+        _ => Err(anyhow::anyhow!(
+            "{op_name} operator requires integer or string operands, got {} and {}",
+            left.describe(),
+            right.describe()
+        )),
+    }
+}
+
 /// Implementation behind [`evaluate`]; kept separate (and anyhow-based)
 /// because it recurses into itself and into `dsl::functions`, where the
 /// surrounding `anyhow::Context` chaining is more convenient than
@@ -435,42 +467,46 @@ pub(crate) fn evaluate_impl(expr: &Expression, context: &EvalContext) -> Result<
             match op {
                 BinaryOperator::And => match (left_value, right_value) {
                     (Value::Boolean(l), Value::Boolean(r)) => Ok(Value::Boolean(l && r)),
-                    _ => Err(anyhow::anyhow!("AND operator requires boolean operands")),
+                    (l, r) => Err(anyhow::anyhow!(
+                        "AND operator requires boolean operands, got {} and {}",
+                        l.describe(),
+                        r.describe()
+                    )),
                 },
                 BinaryOperator::Or => match (left_value, right_value) {
                     (Value::Boolean(l), Value::Boolean(r)) => Ok(Value::Boolean(l || r)),
-                    _ => Err(anyhow::anyhow!("OR operator requires boolean operands")),
+                    (l, r) => Err(anyhow::anyhow!(
+                        "OR operator requires boolean operands, got {} and {}",
+                        l.describe(),
+                        r.describe()
+                    )),
                 },
                 BinaryOperator::Equal => Ok(Value::Boolean(left_value == right_value)),
                 BinaryOperator::NotEqual => Ok(Value::Boolean(left_value != right_value)),
-                BinaryOperator::LessThan => match (left_value, right_value) {
-                    (Value::Integer(l), Value::Integer(r)) => Ok(Value::Boolean(l < r)),
-                    (Value::String(l), Value::String(r)) => Ok(Value::Boolean(l < r)),
-                    _ => Err(anyhow::anyhow!(
-                        "Less than operator requires integer or string operands"
-                    )),
-                },
-                BinaryOperator::GreaterThan => match (left_value, right_value) {
-                    (Value::Integer(l), Value::Integer(r)) => Ok(Value::Boolean(l > r)),
-                    (Value::String(l), Value::String(r)) => Ok(Value::Boolean(l > r)),
-                    _ => Err(anyhow::anyhow!(
-                        "Greater than operator requires integer or string operands"
-                    )),
-                },
-                BinaryOperator::LessThanOrEqual => match (left_value, right_value) {
-                    (Value::Integer(l), Value::Integer(r)) => Ok(Value::Boolean(l <= r)),
-                    (Value::String(l), Value::String(r)) => Ok(Value::Boolean(l <= r)),
-                    _ => Err(anyhow::anyhow!(
-                        "Less than or equal operator requires integer or string operands"
-                    )),
-                },
-                BinaryOperator::GreaterThanOrEqual => match (left_value, right_value) {
-                    (Value::Integer(l), Value::Integer(r)) => Ok(Value::Boolean(l >= r)),
-                    (Value::String(l), Value::String(r)) => Ok(Value::Boolean(l >= r)),
-                    _ => Err(anyhow::anyhow!(
-                        "Greater than or equal operator requires integer or string operands"
-                    )),
-                },
+                BinaryOperator::LessThan => compare_ordered(
+                    "Less than",
+                    &left_value,
+                    &right_value,
+                    std::cmp::Ordering::is_lt,
+                ),
+                BinaryOperator::GreaterThan => compare_ordered(
+                    "Greater than",
+                    &left_value,
+                    &right_value,
+                    std::cmp::Ordering::is_gt,
+                ),
+                BinaryOperator::LessThanOrEqual => compare_ordered(
+                    "Less than or equal",
+                    &left_value,
+                    &right_value,
+                    std::cmp::Ordering::is_le,
+                ),
+                BinaryOperator::GreaterThanOrEqual => compare_ordered(
+                    "Greater than or equal",
+                    &left_value,
+                    &right_value,
+                    std::cmp::Ordering::is_ge,
+                ),
             }
         }
 
@@ -480,12 +516,16 @@ pub(crate) fn evaluate_impl(expr: &Expression, context: &EvalContext) -> Result<
             match op {
                 UnaryOperator::Not => match value {
                     Value::Boolean(b) => Ok(Value::Boolean(!b)),
-                    _ => Err(anyhow::anyhow!("NOT operator requires a boolean operand")),
+                    other => Err(anyhow::anyhow!(
+                        "NOT operator requires a boolean operand, got {}",
+                        other.describe()
+                    )),
                 },
                 UnaryOperator::Minus => match value {
                     Value::Integer(i) => Ok(Value::Integer(-i)),
-                    _ => Err(anyhow::anyhow!(
-                        "Minus operator requires an integer operand"
+                    other => Err(anyhow::anyhow!(
+                        "Minus operator requires an integer operand, got {}",
+                        other.describe()
                     )),
                 },
             }

@@ -302,3 +302,42 @@ fn lint_config_warns_on_empty_config_and_unused_matchers() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn rejects_invalid_exists_bounds_at_config_load() {
+    let err_neg = load_err("lintp:\n  config:\n    .rs: 'exists(\"*.rs\", -1)'\n");
+    assert!(err_neg.contains("non-negative bounds"), "got: {err_neg}");
+
+    let err_inv = load_err("lintp:\n  config:\n    .rs: 'exists(\"*.rs\", 5, 2)'\n");
+    assert!(
+        err_inv.contains("min (5) greater than max (2)"),
+        "got: {err_inv}"
+    );
+}
+
+#[test]
+fn lint_config_in_dir_warns_on_redundant_builtin_and_dead_scope() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    std::fs::create_dir_all(dir.path().join("src"))?;
+    std::fs::write(dir.path().join("src/a.ts"), "")?;
+    let cfg = dir.path().join("lintp.yml");
+    std::fs::write(
+        &cfg,
+        "lintp:\n  custom-matchers:\n    kebab-case: \"matches($BASENAME, /^[a-z0-9]+(?:-[a-z0-9]+)*$/)\"\n  config:\n    \"src/*\":\n      .ts: \"kebab-case\"\n    \"src/componets/*\":\n      .tsx: \"PascalCase\"\n",
+    )?;
+    let parsed = load_config(&cfg)?;
+    let warnings = lintp::config::lint_config_in_dir(&parsed, dir.path());
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("kebab-case") && w.contains("built-in")),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("src/componets/*") && w.contains("does not match")),
+        "{warnings:?}"
+    );
+    Ok(())
+}

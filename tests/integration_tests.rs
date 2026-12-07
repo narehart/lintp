@@ -703,3 +703,175 @@ fn test_cli_dx_exit_codes_json_errors_explain_parity_and_suggestions() -> Result
 
     Ok(())
 }
+
+/// Tests bare root-level file `siblings()`/`exists()`, `--explain` matcher traces,
+/// `--check-config --strict`, `--init --config`, `--max-errors`, `--verbose` timing,
+/// `--completions`, and `--staged` / `--diff`.
+#[test]
+fn test_root_siblings_strict_check_explain_traces_completions_and_git_diff() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let binary_path = PathBuf::from(env!("CARGO_BIN_EXE_lintp"));
+
+    // 1. Bare root-level file target with exists() + siblings() must match full walk.
+    std::fs::write(
+        root.join("lintp.yml"),
+        "lintp:\n  custom-matchers:\n    has-readme: 'exists(\"README.md\") && in(\"README.md\", siblings(\"*.md\"))'\n    unused-one: \"true\"\n  config:\n    .md: \"has-readme\"\n    .ts: \"kebab-case\"\n",
+    )?;
+    std::fs::write(root.join("README.md"), "")?;
+
+    let bare_file = Command::new(&binary_path)
+        .current_dir(root)
+        .arg("README.md")
+        .output()?;
+    assert!(
+        bare_file.status.success(),
+        "bare root file with exists/siblings failed: {}",
+        String::from_utf8_lossy(&bare_file.stdout)
+    );
+
+    // 2. `--explain` shows custom matcher breakdown in human and JSON formats.
+    let explain = Command::new(&binary_path)
+        .current_dir(root)
+        .args(["--explain", "README.md"])
+        .output()?;
+    assert!(explain.status.success());
+    let explain_out = String::from_utf8_lossy(&explain.stdout);
+    assert!(explain_out.contains("matchers:"), "got: {explain_out}");
+    assert!(explain_out.contains("has-readme"), "got: {explain_out}");
+
+    let explain_json = Command::new(&binary_path)
+        .current_dir(root)
+        .args(["--explain", "README.md", "--format", "json"])
+        .output()?;
+    let parsed: serde_json::Value = serde_json::from_slice(&explain_json.stdout)?;
+    assert_eq!(parsed["matchers"][0]["name"], "has-readme");
+    assert_eq!(parsed["matchers"][0]["matched"], true);
+
+    // 3. `--check-config --strict` exits 2 when warnings exist (human & JSON).
+    let strict_human = Command::new(&binary_path)
+        .current_dir(root)
+        .args(["--check-config", "--strict"])
+        .output()?;
+    assert_eq!(strict_human.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&strict_human.stdout).contains("failed strict check"));
+
+    let strict_json = Command::new(&binary_path)
+        .current_dir(root)
+        .args(["--check-config", "--strict", "--format", "json"])
+        .output()?;
+    assert_eq!(strict_json.status.code(), Some(2));
+    let strict_parsed: serde_json::Value = serde_json::from_slice(&strict_json.stdout)?;
+    assert_eq!(strict_parsed["valid"], false);
+
+    // 4. `--init --config custom.yml` honors `--config` and detects Go/Java projects.
+    std::fs::write(root.join("go.mod"), "module example.com/app\n")?;
+    let init_custom = Command::new(&binary_path)
+        .current_dir(root)
+        .args(["--init", "--config", "custom.yml"])
+        .output()?;
+    assert!(init_custom.status.success());
+    assert!(root.join("custom.yml").is_file());
+    assert!(String::from_utf8_lossy(&init_custom.stdout).contains("Go"));
+    std::fs::remove_file(root.join("custom.yml"))?;
+
+    // 5. `--max-errors 1` caps printed failures and `--verbose` prints duration.
+    std::fs::write(root.join("BadOne.ts"), "")?;
+    std::fs::write(root.join("BadTwo.ts"), "")?;
+    let capped = Command::new(&binary_path)
+        .current_dir(root)
+        .args(["--max-errors", "1", "--verbose"])
+        .output()?;
+    assert_eq!(capped.status.code(), Some(1));
+    let capped_out = String::from_utf8_lossy(&capped.stdout);
+    assert!(
+        capped_out.contains("… and 1 more failure"),
+        "got: {capped_out}"
+    );
+    assert!(
+        capped_out.contains("ms\n") || capped_out.contains("s\n"),
+        "expected timing in verbose output, got: {capped_out}"
+    );
+
+    // 6. `--completions zsh` prints shell completion script.
+    let comp = Command::new(&binary_path)
+        .args(["--completions", "zsh"])
+        .output()?;
+    assert!(comp.status.success());
+    assert!(String::from_utf8_lossy(&comp.stdout).contains("#compdef lintp"));
+
+    // 7. `--staged` and `--diff HEAD` lint only git-changed files.
+    let git_init = Command::new("git").current_dir(root).arg("init").output()?;
+    assert!(git_init.status.success());
+    let _ = Command::new("git")
+        .current_dir(root)
+        .args(["config", "user.email", "test@example.com"])
+        .output()?;
+    let _ = Command::new("git")
+        .current_dir(root)
+        .args(["config", "user.name", "Test"])
+        .output()?;
+    let _ = Command::new("git")
+        .current_dir(root)
+        .args(["add", "lintp.yml", "README.md", "BadOne.ts"])
+        .output()?;
+    let commit_out = Command::new("git")
+        .current_dir(root)
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--no-verify",
+            "-m",
+            "chore: init",
+        ])
+        .output()?;
+    assert!(
+        commit_out.status.success(),
+        "git commit failed: {}",
+        String::from_utf8_lossy(&commit_out.stderr)
+    );
+
+    // Clean diff against HEAD -> 0 changed files.
+    let empty_staged = Command::new(&binary_path)
+        .current_dir(root)
+        .arg("--staged")
+        .output()?;
+    assert!(empty_staged.status.success());
+    assert!(String::from_utf8_lossy(&empty_staged.stdout).contains("0 changed files"));
+
+    // Stage only a valid file -> `--staged` passes despite existing BadOne.ts in repo!
+    std::fs::write(root.join("good-file.ts"), "")?;
+    let _ = Command::new("git")
+        .current_dir(root)
+        .args(["add", "good-file.ts"])
+        .output()?;
+    let staged_ok = Command::new(&binary_path)
+        .current_dir(root)
+        .arg("--staged")
+        .output()?;
+    assert!(
+        staged_ok.status.success(),
+        "expected --staged to check only good-file.ts, got: {}",
+        String::from_utf8_lossy(&staged_ok.stdout)
+    );
+
+    // Stage BadTwo.ts -> `--diff HEAD` catches BadTwo.ts.
+    let _ = Command::new("git")
+        .current_dir(root)
+        .args(["add", "BadTwo.ts"])
+        .output()?;
+    let diff_fail = Command::new(&binary_path)
+        .current_dir(root)
+        .args(["--diff", "HEAD"])
+        .output()?;
+    assert_eq!(diff_fail.status.code(), Some(1));
+    let diff_out = String::from_utf8_lossy(&diff_fail.stdout);
+    assert!(diff_out.contains("BadTwo.ts"), "got: {diff_out}");
+    assert!(
+        !diff_out.contains("BadOne.ts"),
+        "unchanged BadOne.ts must not be checked: {diff_out}"
+    );
+
+    Ok(())
+}
