@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.12.0 (2026-12-08)
+
+## What's Changed
+* ci: bump actions/upload-pages-artifact from 3.0.1 to 5.0.0 by @dependabot[bot] in https://github.com/narehart/lintp/pull/105
+* ci: bump actions/setup-node from 4.4.0 to 7.0.0 by @dependabot[bot] in https://github.com/narehart/lintp/pull/107
+* ci: bump softprops/action-gh-release from 1 to 3 by @dependabot[bot] in https://github.com/narehart/lintp/pull/108
+* ci: bump actions/deploy-pages from 5.0.0 to 5.0.1 by @dependabot[bot] in https://github.com/narehart/lintp/pull/111
+* ci: bump taiki-e/install-action from 2.86.6 to 2.87.11 by @dependabot[bot] in https://github.com/narehart/lintp/pull/113
+* chore(deps): take compatible pending npm and cargo updates by @narehart in https://github.com/narehart/lintp/pull/125
+* ci: bump actions/setup-node from 7.0.0 to 7.2.0 by @dependabot[bot] in https://github.com/narehart/lintp/pull/126
+* ci: bump softprops/action-gh-release from 3.0.3 to 3.0.5 by @dependabot[bot] in https://github.com/narehart/lintp/pull/127
+* chore(deps): update anyhow and walkdir and ignore pest >= 2.9.1 by @narehart in https://github.com/narehart/lintp/pull/129
+* ci: bump taiki-e/install-action from 2.87.11 to 2.90.12 by @dependabot[bot] in https://github.com/narehart/lintp/pull/130
+* ci: bump Swatinem/rust-cache from 2.9.2 to 2.9.3 by @dependabot[bot] in https://github.com/narehart/lintp/pull/131
+* chore(deps-dev): update vitest to v5 and commitizen packages by @narehart in https://github.com/narehart/lintp/pull/137
+* ci: update dtolnay/rust-toolchain requirement to df2a88e9fe4098bad09cb42c3dec7187f15861fc by @dependabot[bot] in https://github.com/narehart/lintp/pull/138
+* ci: bump amannn/action-semantic-pull-request from 6.1.1 to 6.1.4 by @dependabot[bot] in https://github.com/narehart/lintp/pull/139
+* feat: improve CLI output, diagnostics, rename hints, and exit codes by @narehart in https://github.com/narehart/lintp/pull/140
+* docs: update CLI docs, DSL reference, llms.txt, and demo gif by @narehart in https://github.com/narehart/lintp/pull/141
+* chore: add doc-sync tests, demo automation, and contributor guardrails by @narehart in https://github.com/narehart/lintp/pull/142
+* feat: add git diff linting, matcher traces, strict config checks, and DSL diagnostics by @narehart in https://github.com/narehart/lintp/pull/144
+* docs: refresh demo gif by @lintp-release-bot[bot] in https://github.com/narehart/lintp/pull/143
+* ci: upgrade release-please action and use default token for releases by @narehart in https://github.com/narehart/lintp/pull/150
+* ci: use app token for release-please release creation by @narehart in https://github.com/narehart/lintp/pull/151
+
+## New Contributors
+* @dependabot[bot] made their first contribution in https://github.com/narehart/lintp/pull/105
+
+**Full Changelog**: https://github.com/narehart/lintp/compare/v0.11.0...v0.12.0
+
 ## 0.11.0 (2026-12-06)
 
 ## What's Changed
