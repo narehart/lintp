@@ -4,10 +4,12 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch:
 
 permissions:
   contents: write
   pull-requests: write
+  issues: write
 
 jobs:
   release-please:
@@ -17,7 +19,23 @@ jobs:
       tag_name: ${{ steps.release.outputs.tag_name }}
       version: ${{ steps.release.outputs.version }}
     steps:
-      # Generate the App token BEFORE release-please so the release PR is
+      # Create GitHub Releases using GITHUB_TOKEN (contents/pull-requests/issues:write).
+      # Downstream build/publish jobs run in this same workflow via `needs:`, so
+      # release creation does not need an App token to trigger other workflows,
+      # avoiding GitHub App 403 ("Resource not accessible by integration") errors
+      # on POST /repos/.../releases.
+      #
+      # No release-type/extra-files inputs: passing release-type bypasses
+      # release-please-config.json, whose json updater is what keeps
+      # package.json's version in sync.
+      - name: Create GitHub Release
+        id: release
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          skip-github-pull-request: true
+
+      # Generate the App token for opening/updating the release PR so it is
       # authored by the App, not github-actions[bot]. PRs opened via the
       # default GITHUB_TOKEN are treated as first-time-contributor PRs: their
       # required checks demand manual maintainer approval, and the events they
@@ -37,13 +55,12 @@ jobs:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
 
-      # No release-type/extra-files inputs: passing release-type bypasses
-      # release-please-config.json, whose json updater is what keeps
-      # package.json's version in sync (extra-files is not a v4 input).
-      - uses: google-github-actions/release-please-action@e4dc86ba9405554aeba3c6bb2d169500e7d3b4ee # v4.1.1
-        id: release
+      - name: Create or update release PR
+        id: release-pr
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
           token: ${{ steps.app-token.outputs.token }}
+          skip-github-release: true
 
       # Auto-merge so the release PR merges itself once the required checks go
       # green; the merge push then re-triggers this workflow to cut the release.
@@ -52,10 +69,10 @@ jobs:
       # error that fails the job (observed on the 0.3.2 and post-merge runs).
       # Gate on the string output and parse the JSON in shell instead.
       - name: Enable auto-merge on the release PR
-        if: ${{ steps.release.outputs.prs_created == 'true' }}
+        if: ${{ steps.release-pr.outputs.prs_created == 'true' }}
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          RELEASE_PR: ${{ steps.release.outputs.pr }}
+          RELEASE_PR: ${{ steps.release-pr.outputs.pr }}
         run: |
           gh pr merge --merge --auto "$(jq -r .number <<< "$RELEASE_PR")" \
             --repo ${{ github.repository }}
