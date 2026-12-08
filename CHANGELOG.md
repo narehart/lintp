@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.12.1 (2026-12-08)
+
+## What's Changed
+* ci: switch npm and crates.io publishing to oidc trusted publishing by @narehart in https://github.com/narehart/lintp/pull/153
+
+
+**Full Changelog**: https://github.com/narehart/lintp/compare/v0.12.0...v0.12.1
+
 ## 0.12.0 (2026-12-08)
 
 ## What's Changed
