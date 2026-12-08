@@ -19,35 +19,21 @@ jobs:
       tag_name: ${{ steps.release.outputs.tag_name }}
       version: ${{ steps.release.outputs.version }}
     steps:
-      # Create GitHub Releases using GITHUB_TOKEN (contents/pull-requests/issues:write).
-      # Downstream build/publish jobs run in this same workflow via `needs:`, so
-      # release creation does not need an App token to trigger other workflows,
-      # avoiding GitHub App 403 ("Resource not accessible by integration") errors
-      # on POST /repos/.../releases.
+      # Generate the App token BEFORE release-please so both release PRs and
+      # GitHub Releases are created by the App, not github-actions[bot].
       #
-      # No release-type/extra-files inputs: passing release-type bypasses
-      # release-please-config.json, whose json updater is what keeps
-      # package.json's version in sync.
-      - name: Create GitHub Release
-        id: release
-        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          skip-github-pull-request: true
-
-      # Generate the App token for opening/updating the release PR so it is
-      # authored by the App, not github-actions[bot]. PRs opened via the
-      # default GITHUB_TOKEN are treated as first-time-contributor PRs: their
-      # required checks demand manual maintainer approval, and the events they
-      # emit never trigger workflows. An App (installed with write access) is a
-      # recognized member, so its PRs run checks with no approval and their
-      # events trigger workflows normally — which is why no close/reopen kick
-      # is needed below.
+      # Why an App token is required for both:
+      # 1. PRs opened via GITHUB_TOKEN are treated as first-time-contributor
+      #    PRs (requiring manual approval and suppressing workflow triggers).
+      # 2. GitHub refuses to let any token without Workflows:write create a
+      #    tag/release targeting an older commit whose .github/workflows/**
+      #    differs from main HEAD (which happens whenever a workflow PR merges
+      #    between a release PR merge and release creation). GITHUB_TOKEN can
+      #    never hold Workflows:write.
       #
-      # Requires the App to have Contents, Pull requests, AND Issues set to
-      # Read and write. Issues:write is what release-please uses for its
-      # "autorelease: *" PR labels; without it release-please fails with
-      # "Resource not accessible by integration".
+      # Requires the App to have Contents, Pull requests, Issues, AND Workflows
+      # set to Read and write. Without Issues:write or Workflows:write,
+      # release-please fails with "Resource not accessible by integration".
       - name: Generate app token
         id: app-token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
@@ -55,12 +41,14 @@ jobs:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
 
-      - name: Create or update release PR
-        id: release-pr
+      # No release-type/extra-files inputs: passing release-type bypasses
+      # release-please-config.json, whose json updater is what keeps
+      # package.json's version in sync.
+      - name: Run release-please
+        id: release
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
           token: ${{ steps.app-token.outputs.token }}
-          skip-github-release: true
 
       # Auto-merge so the release PR merges itself once the required checks go
       # green; the merge push then re-triggers this workflow to cut the release.
@@ -69,10 +57,10 @@ jobs:
       # error that fails the job (observed on the 0.3.2 and post-merge runs).
       # Gate on the string output and parse the JSON in shell instead.
       - name: Enable auto-merge on the release PR
-        if: ${{ steps.release-pr.outputs.prs_created == 'true' }}
+        if: ${{ steps.release.outputs.prs_created == 'true' }}
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          RELEASE_PR: ${{ steps.release-pr.outputs.pr }}
+          RELEASE_PR: ${{ steps.release.outputs.pr }}
         run: |
           gh pr merge --merge --auto "$(jq -r .number <<< "$RELEASE_PR")" \
             --repo ${{ github.repository }}
