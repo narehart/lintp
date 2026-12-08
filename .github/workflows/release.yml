@@ -5,19 +5,25 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional existing release tag (e.g. v0.12.0) to re-publish without running release-please"
+        required: false
+        type: string
 
-permissions:
-  contents: write
-  pull-requests: write
-  issues: write
+permissions: {}
 
 jobs:
   release-please:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
     outputs:
-      release_created: ${{ steps.release.outputs.release_created }}
-      tag_name: ${{ steps.release.outputs.tag_name }}
-      version: ${{ steps.release.outputs.version }}
+      release_created: ${{ steps.resolve.outputs.release_created }}
+      tag_name: ${{ steps.resolve.outputs.tag_name }}
+      version: ${{ steps.resolve.outputs.version }}
     steps:
       # Generate the App token BEFORE release-please so both release PRs and
       # GitHub Releases are created by the App, not github-actions[bot].
@@ -35,6 +41,7 @@ jobs:
       # set to Read and write. Without Issues:write or Workflows:write,
       # release-please fails with "Resource not accessible by integration".
       - name: Generate app token
+        if: ${{ inputs.tag == '' }}
         id: app-token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
@@ -45,6 +52,7 @@ jobs:
       # release-please-config.json, whose json updater is what keeps
       # package.json's version in sync.
       - name: Run release-please
+        if: ${{ inputs.tag == '' }}
         id: release
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
@@ -57,7 +65,7 @@ jobs:
       # error that fails the job (observed on the 0.3.2 and post-merge runs).
       # Gate on the string output and parse the JSON in shell instead.
       - name: Enable auto-merge on the release PR
-        if: ${{ steps.release.outputs.prs_created == 'true' }}
+        if: ${{ inputs.tag == '' && steps.release.outputs.prs_created == 'true' }}
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           RELEASE_PR: ${{ steps.release.outputs.pr }}
@@ -65,9 +73,30 @@ jobs:
           gh pr merge --merge --auto "$(jq -r .number <<< "$RELEASE_PR")" \
             --repo ${{ github.repository }}
 
+      - name: Resolve release outputs
+        id: resolve
+        env:
+          MANUAL_TAG: ${{ inputs.tag }}
+          RP_CREATED: ${{ steps.release.outputs.release_created }}
+          RP_TAG: ${{ steps.release.outputs.tag_name }}
+          RP_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          if [[ -n "$MANUAL_TAG" ]]; then
+            echo "release_created=true" >> "$GITHUB_OUTPUT"
+            echo "tag_name=${MANUAL_TAG}" >> "$GITHUB_OUTPUT"
+            echo "version=${MANUAL_TAG#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "release_created=${RP_CREATED}" >> "$GITHUB_OUTPUT"
+            echo "tag_name=${RP_TAG}" >> "$GITHUB_OUTPUT"
+            echo "version=${RP_VERSION}" >> "$GITHUB_OUTPUT"
+          fi
+
   build-binaries:
     needs: release-please
-    if: ${{ needs.release-please.outputs.release_created }}
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    permissions:
+      contents: write
+      id-token: write
     strategy:
       # One platform failing must not cancel the others' uploads
       fail-fast: false
@@ -184,6 +213,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # npm OIDC trusted publishing requires npm >= 11.5.1 (bundled Node 22
+      # ships npm 10.x). Invoke npm@latest via npx to avoid global self-upgrade
+      # EPERM locks on Windows runners.
       - name: Publish platform package to npm
         shell: bash
         run: |
@@ -191,41 +223,41 @@ jobs:
           # sync it into package.json before deriving the platform package
           npm run sync-toml
           PKG_DIR=$(npx tsx scripts/prepare-platform-package.ts --target ${{ matrix.target }} | sed 's/^Platform package ready: //')
-          npm config set //registry.npmjs.org/:_authToken ${{ secrets.NPM_TOKEN }}
-          npm publish "$PKG_DIR"
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          npx --yes npm@latest publish "$PKG_DIR" --access public
 
   publish-npm:
     needs: [release-please, build-binaries]
-    if: ${{ needs.release-please.outputs.release_created }}
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.release-please.outputs.tag_name }}
 
-      - name: Install asdf
-        uses: asdf-vm/actions/install@b7bcd026f18772e44fe1026d729e1611cc435d47 # v4.0.1
+      - name: Install Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ".tool-versions"
 
       - name: Install dependencies
         run: npm ci
 
-      - name: Configure npm registry
-        run: npm config set //registry.npmjs.org/:_authToken ${{ secrets.NPM_TOKEN }}
-
       # prepublishOnly builds TypeScript, syncs Cargo.toml metadata, and pins
-      # optionalDependencies automatically before publishing.
+      # optionalDependencies automatically before publishing via OIDC.
       - name: Publish to npm
-        run: npm publish
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npx --yes npm@latest publish --access public
 
   publish-crate:
     needs: release-please
-    if: ${{ needs.release-please.outputs.release_created }}
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -235,7 +267,11 @@ jobs:
       - name: Install asdf
         uses: asdf-vm/actions/install@b7bcd026f18772e44fe1026d729e1611cc435d47 # v4.0.1
 
+      - name: Authenticate with crates.io
+        id: crates-auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
       - name: Publish to crates.io
         run: cargo publish
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
