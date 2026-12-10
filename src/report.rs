@@ -536,7 +536,35 @@ pub fn write_fix_report<W: Write>(out: &mut W, report: &FixReport, format: Forma
     };
 
     match format {
-        Format::Json => write_fix_json(out, report, summary)?,
+        Format::Json => {
+            let doc = JsonFixReport {
+                dry_run: report.dry_run,
+                summary,
+                fixes: report
+                    .entries
+                    .iter()
+                    .map(|e| {
+                        let (status, error) = match &e.status {
+                            FixStatus::Renamed => {
+                                (if report.dry_run { "planned" } else { "renamed" }, None)
+                            }
+                            FixStatus::SkippedCollision => ("skipped_collision", None),
+                            FixStatus::Error(msg) => ("error", Some(msg.as_str())),
+                        };
+                        JsonFixEntry {
+                            from: slashed_path(&e.from),
+                            to: slashed_path(&e.to),
+                            rule: &e.rule,
+                            status,
+                            error,
+                        }
+                    })
+                    .collect(),
+                unfixable: report.unfixable.iter().map(JsonResult::from).collect(),
+            };
+            serde_json::to_writer_pretty(&mut *out, &doc)?;
+            writeln!(out)?;
+        }
         Format::Github => write_fix_github(out, report)?,
         Format::Human => write_fix_human(out, report, &summary, remaining)?,
     }
@@ -558,40 +586,6 @@ fn summarize_fixes(report: &FixReport) -> JsonFixSummary {
         }
     }
     summary
-}
-
-fn write_fix_json<W: Write>(
-    out: &mut W,
-    report: &FixReport,
-    summary: JsonFixSummary,
-) -> Result<()> {
-    let fixes = report
-        .entries
-        .iter()
-        .map(|e| {
-            let (status, error) = match &e.status {
-                FixStatus::Renamed => (if report.dry_run { "planned" } else { "renamed" }, None),
-                FixStatus::SkippedCollision => ("skipped_collision", None),
-                FixStatus::Error(msg) => ("error", Some(msg.as_str())),
-            };
-            JsonFixEntry {
-                from: slashed_path(&e.from),
-                to: slashed_path(&e.to),
-                rule: &e.rule,
-                status,
-                error,
-            }
-        })
-        .collect();
-    let doc = JsonFixReport {
-        dry_run: report.dry_run,
-        summary,
-        fixes,
-        unfixable: report.unfixable.iter().map(JsonResult::from).collect(),
-    };
-    serde_json::to_writer_pretty(&mut *out, &doc)?;
-    writeln!(out)?;
-    Ok(())
 }
 
 fn write_fix_github<W: Write>(out: &mut W, report: &FixReport) -> Result<()> {
