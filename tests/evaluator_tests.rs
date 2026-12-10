@@ -495,6 +495,20 @@ fn test_suggest_case_rename_covers_all_builtin_conventions() {
         suggest_case_rename("MyApp", "Tests", true, "kebab-case"),
         None
     );
+    // Leading/trailing underscores (Python dunder files, Sass partials) must not be stripped.
+    assert_eq!(
+        suggest_case_rename("__init__", "py", false, "snake-case"),
+        None
+    );
+    assert_eq!(
+        suggest_case_rename("__main__", "py", false, "snake-case"),
+        None
+    );
+    assert_eq!(
+        suggest_case_rename("_private", "ts", false, "kebab-case"),
+        None
+    );
+    assert_eq!(suggest_case_rename("foo_", "py", false, "snake-case"), None);
     // Non-ASCII and lossy punctuation must not silently drop characters.
     assert_eq!(
         suggest_case_rename("CaféMenu", "ts", false, "kebab-case"),

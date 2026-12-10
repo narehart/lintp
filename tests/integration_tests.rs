@@ -1054,7 +1054,7 @@ fn test_fix_list_matchers_multi_explain_smart_init_and_staged_dirs() -> Result<(
     assert!(root.join("src/auth-helper.ts").exists());
     assert!(root.join("src/api-client.ts").exists());
 
-    // Remove unfixable `a.py` and confirm `--fix` exits 0 ("Nothing to fix").
+    // Remove unfixable `a.py` and confirm `--fix` and `--fix --dry-run --quiet` exit 0.
     std::fs::remove_file(root.join("src/a.py"))?;
     let fix_clean = Command::new(&binary_path)
         .current_dir(root)
@@ -1062,6 +1062,16 @@ fn test_fix_list_matchers_multi_explain_smart_init_and_staged_dirs() -> Result<(
         .output()?;
     assert!(fix_clean.status.success());
     assert!(String::from_utf8_lossy(&fix_clean.stdout).contains("Nothing to fix"));
+
+    let dry_quiet_clean = Command::new(&binary_path)
+        .current_dir(root)
+        .args(["--fix", "--dry-run", "--quiet"])
+        .output()?;
+    assert!(
+        dry_quiet_clean.status.success(),
+        "expected --fix --dry-run --quiet on clean repo to exit 0"
+    );
+    assert!(dry_quiet_clean.stdout.is_empty());
 
     // 9. `--staged` checks ancestor `.dir` rules AND handles spaces + Unicode (`-z`).
     assert!(Command::new("git")
@@ -1157,6 +1167,99 @@ fn test_fix_list_matchers_multi_explain_smart_init_and_staged_dirs() -> Result<(
         "expected exit 2 on invalid auto-discovered lintp.yml, stderr: {}",
         String::from_utf8_lossy(&broken_list.stderr)
     );
+
+    // 12. `--init` tie-breaking: 1 kebab-case + 1 snake-case `.ts` file is ambiguous
+    //     and must fall back to the TypeScript default (`kebab-case`).
+    let tie_dir = tempfile::tempdir()?;
+    std::fs::write(tie_dir.path().join("tsconfig.json"), "{}\n")?;
+    std::fs::write(tie_dir.path().join("my-file.ts"), "")?;
+    std::fs::write(tie_dir.path().join("my_file.ts"), "")?;
+    let tie_init = Command::new(&binary_path)
+        .current_dir(tie_dir.path())
+        .arg("--init")
+        .output()?;
+    assert!(tie_init.status.success());
+    let tie_cfg = std::fs::read_to_string(tie_dir.path().join("lintp.yml"))?;
+    assert!(
+        tie_cfg.contains(".ts: \"kebab-case\""),
+        "expected tied sample to fall back to default kebab-case, got:\n{tie_cfg}"
+    );
+
+    // 13. Staged symlinks keep their own path (not dereferenced to target) under `--staged` and `--fix`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_repo = tempfile::tempdir()?;
+        let sroot = sym_repo.path();
+        std::fs::write(
+            sroot.join("lintp.yml"),
+            "lintp:\n  config:\n    .ts: \"kebab-case\"\n  ignore:\n    - lintp.yml\n    - .git\n",
+        )?;
+        std::fs::write(sroot.join("good-name.ts"), "target")?;
+        assert!(Command::new("git")
+            .current_dir(sroot)
+            .arg("init")
+            .output()?
+            .status
+            .success());
+        let _ = Command::new("git")
+            .current_dir(sroot)
+            .args(["config", "user.email", "test@example.com"])
+            .output()?;
+        let _ = Command::new("git")
+            .current_dir(sroot)
+            .args(["config", "user.name", "Test"])
+            .output()?;
+        let _ = Command::new("git")
+            .current_dir(sroot)
+            .args(["add", "."])
+            .output()?;
+        assert!(Command::new("git")
+            .current_dir(sroot)
+            .args(["commit", "--no-gpg-sign", "-m", "chore: init"])
+            .output()?
+            .status
+            .success());
+
+        symlink("good-name.ts", sroot.join("BadLink.ts"))?;
+        let _ = Command::new("git")
+            .current_dir(sroot)
+            .args(["add", "BadLink.ts"])
+            .output()?;
+
+        let sym_staged = Command::new(&binary_path)
+            .current_dir(sroot)
+            .arg("--staged")
+            .output()?;
+        assert_eq!(sym_staged.status.code(), Some(1));
+        let sym_out = String::from_utf8_lossy(&sym_staged.stdout);
+        assert!(
+            sym_out.contains("BadLink.ts"),
+            "expected staged symlink to be linted as BadLink.ts, got: {sym_out}"
+        );
+
+        let sym_fix = Command::new(&binary_path)
+            .current_dir(sroot)
+            .args(["--staged", "--fix"])
+            .output()?;
+        assert!(
+            sym_fix.status.success(),
+            "expected --staged --fix to rename symlink cleanly, stdout: {}",
+            String::from_utf8_lossy(&sym_fix.stdout)
+        );
+        assert!(
+            sroot
+                .join("bad-link.ts")
+                .symlink_metadata()?
+                .file_type()
+                .is_symlink(),
+            "symlink itself should be renamed to bad-link.ts"
+        );
+        assert!(
+            sroot.join("good-name.ts").is_file(),
+            "symlink target must remain untouched"
+        );
+    }
 
     Ok(())
 }

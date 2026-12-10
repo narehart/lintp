@@ -297,15 +297,29 @@ fn infer_conventions(dir: &Path) -> HashMap<String, &'static str> {
 
     let mut inferred = HashMap::new();
     for (key, (total, all_hits, distinctive)) in stats {
-        let Some((best_idx, &best_distinctive)) = distinctive
+        let Some(&best_distinctive) = distinctive.iter().max() else {
+            continue;
+        };
+        if best_distinctive == 0 {
+            continue;
+        }
+        // Treat ties as ambiguous and fall back to the language default.
+        let is_tied = distinctive
             .iter()
-            .enumerate()
-            .max_by_key(|(_, &count)| count)
+            .filter(|&&count| count == best_distinctive)
+            .count()
+            > 1;
+        if is_tied {
+            continue;
+        }
+        let Some(best_idx) = distinctive
+            .iter()
+            .position(|&count| count == best_distinctive)
         else {
             continue;
         };
-        // Require at least one unambiguous sample and >= 50% overall conformance.
-        if best_distinctive > 0 && all_hits[best_idx] * 2 >= total {
+        // Require >= 50% overall conformance across all samples for this key.
+        if all_hits[best_idx] * 2 >= total {
             inferred.insert(key, style_regexes[best_idx].0);
         }
     }
@@ -524,10 +538,16 @@ fn resolve_git_targets(root: &Path, staged: bool, diff_ref: Option<&str>) -> Res
         }
         let rel = String::from_utf8_lossy(raw);
         let abs = git_root.join(rel.as_ref());
-        if !abs.exists() {
+        if abs.symlink_metadata().is_err() {
             continue;
         }
-        let canonical = abs.canonicalize().unwrap_or(abs);
+        // Canonicalize only the parent directory so staged symlinks keep their
+        // own path and filename instead of dereferencing to their target.
+        let canonical = abs
+            .parent()
+            .and_then(|p| p.canonicalize().ok())
+            .and_then(|p| abs.file_name().map(|name| p.join(name)))
+            .unwrap_or(abs);
         if !canonical.starts_with(&abs_root) {
             continue;
         }
@@ -679,12 +699,7 @@ fn run() -> Result<CliOutcome> {
     if cli.fix {
         let fix_report = lint::apply_fixes(&results, cli.dry_run);
         let passed = if cli.quiet {
-            !fix_report.dry_run
-                && fix_report.unfixable.is_empty()
-                && fix_report
-                    .entries
-                    .iter()
-                    .all(|e| e.status == lint::FixStatus::Renamed)
+            fix_report.is_clean()
         } else {
             report::write_fix_report(&mut out, &fix_report, cli.format)?
         };

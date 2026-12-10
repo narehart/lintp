@@ -83,6 +83,17 @@ pub struct FixReport {
     pub unfixable: Vec<LintResult>,
 }
 
+impl FixReport {
+    /// Returns `true` when no violations remain on disk (including a `--dry-run`
+    /// that found nothing to rename or fix).
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        (!self.dry_run || self.entries.is_empty())
+            && self.unfixable.is_empty()
+            && self.entries.iter().all(|e| e.status == FixStatus::Renamed)
+    }
+}
+
 /// Evaluated status of a named custom matcher referenced by a rule,
 /// surfaced by `lintp --explain <PATH>`.
 #[must_use]
@@ -363,8 +374,13 @@ pub fn run_lint_with_options(
     let recurse_dirs = options.recurse_dirs;
 
     for target in targets {
-        let meta = match std::fs::metadata(target) {
-            Ok(meta) => meta,
+        let is_dir = match std::fs::symlink_metadata(target) {
+            Ok(link_meta) if link_meta.file_type().is_symlink() => {
+                // Follow live symlink targets to classify symlinked directories
+                // under `.dir`, while treating dangling symlinks as files.
+                std::fs::metadata(target).is_ok_and(|meta| meta.is_dir())
+            }
+            Ok(meta) => meta.is_dir(),
             Err(e) => {
                 results.push(LintResult::Failure {
                     path: target.clone(),
@@ -376,7 +392,6 @@ pub fn run_lint_with_options(
                 continue;
             }
         };
-        let is_dir = meta.is_dir();
         if !recurse_dirs || !is_dir {
             let name = path_file_name(target)?;
             let rel_path = compute_rel_path(root, target);
@@ -621,6 +636,22 @@ fn path_is_within(root: &Path, candidate: &Path) -> bool {
     false
 }
 
+/// Canonicalize `path`'s parent directory while keeping its own final
+/// component intact so symlinks are never dereferenced to their target's name.
+fn canonicalize_preserving_leaf(path: &Path) -> std::io::Result<PathBuf> {
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let parent_dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(abs_parent) = parent_dir.canonicalize() {
+            return Ok(abs_parent.join(name));
+        }
+    }
+    path.canonicalize()
+}
+
 /// Compute `path` relative to `root` without a leading `./`, falling back to
 /// canonicalized prefix stripping when `root` and `path` mix absolute and
 /// relative representations (e.g. discovered `/repo/lintp.yml` + `src/a.rs`).
@@ -628,7 +659,8 @@ fn compute_rel_path(root: &Path, path: &Path) -> PathBuf {
     if let Ok(rel) = path.strip_prefix(root) {
         return rel.to_path_buf();
     }
-    if let (Ok(abs_root), Ok(abs_path)) = (root.canonicalize(), path.canonicalize()) {
+    if let (Ok(abs_root), Ok(abs_path)) = (root.canonicalize(), canonicalize_preserving_leaf(path))
+    {
         if let Ok(rel) = abs_path.strip_prefix(&abs_root) {
             return rel.to_path_buf();
         }

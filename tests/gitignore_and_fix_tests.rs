@@ -170,6 +170,79 @@ lintp:
 }
 
 #[test]
+fn test_gitignore_deeper_negation_crlf_and_trailing_spaces() -> Result<()> {
+    let temp = tempdir()?;
+    let root = temp.path();
+
+    // Root `.gitignore` ignores all `*.gen.ts`, plus CRLF trailing-space and escaped-space rules.
+    fs::write(
+        root.join(".gitignore"),
+        "*.gen.ts\r\nTrail.ts   \r\nSpace\\ \r\n",
+    )?;
+    fs::create_dir_all(root.join("pkg"))?;
+    // Deeper `pkg/.gitignore` overrides the root `*.gen.ts` rule for `Keep.gen.ts`.
+    fs::write(root.join("pkg/.gitignore"), "!Keep.gen.ts\n")?;
+
+    fs::write(root.join("pkg/Keep.gen.ts"), "")?;
+    fs::write(root.join("pkg/Other.gen.ts"), "")?;
+    fs::write(root.join("Trail.ts"), "")?;
+
+    let config = load_yaml(
+        root,
+        r#"
+lintp:
+  respect-gitignore: true
+  config:
+    .ts: "kebab-case"
+    .*: "kebab-case"
+  ignore:
+    - .gitignore
+    - lintp.yml
+"#,
+    )?;
+
+    let results = run_lint_paths(root, &[root.to_path_buf()], &config, false)?;
+    let failed: Vec<String> = results
+        .iter()
+        .filter_map(|r| match r {
+            LintResult::Failure { path, .. } => Some(
+                path.strip_prefix(root)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+            ),
+            LintResult::Success(_) => None,
+        })
+        .collect();
+
+    assert!(
+        failed.contains(&"pkg/Keep.gen.ts".to_string()),
+        "deeper !Keep.gen.ts must un-ignore pkg/Keep.gen.ts: {failed:?}"
+    );
+    assert!(
+        !failed.contains(&"pkg/Other.gen.ts".to_string()),
+        "pkg/Other.gen.ts must stay ignored by root *.gen.ts: {failed:?}"
+    );
+    assert!(
+        !failed.contains(&"Trail.ts".to_string()),
+        "Trail.ts must be ignored despite trailing spaces and CRLF: {failed:?}"
+    );
+
+    // Escaped trailing space `Space\ ` ignores `Space ` but not `Space`
+    // (tested via explain so it stays portable across Windows and Unix).
+    let exp_space_trailing =
+        explain_path_with_gitignore(root, &root.join("Space "), &config, false)?;
+    assert_eq!(
+        exp_space_trailing.ignored_by.as_deref(),
+        Some(".gitignore: Space\\ ")
+    );
+    let exp_space_plain = explain_path_with_gitignore(root, &root.join("Space"), &config, false)?;
+    assert_eq!(exp_space_plain.ignored_by, None);
+
+    Ok(())
+}
+
+#[test]
 fn test_gitignore_worktree_gitdir_and_commondir() -> Result<()> {
     let temp = tempdir()?;
     let root = temp.path();
@@ -522,18 +595,21 @@ lintp:
     assert!(oroot.join("BadFile.ts").exists());
     assert!(oroot.join("app-widget.ts").exists());
 
-    // 4. Dotted directory (`MyApp.Tests/`) and non-ASCII filename (`CaféMenu.ts`)
-    //    must not drop `.Tests` or `é`.
+    // 4. Dotted directory (`MyApp.Tests/`), non-ASCII (`CaféMenu.ts`), and
+    //    Python dunder files (`__init__.py`, `__main__.py`) must not be renamed.
     let lossy_dir = tempdir()?;
     let lroot = lossy_dir.path();
     fs::create_dir_all(lroot.join("MyApp.Tests"))?;
     fs::write(lroot.join("CaféMenu.ts"), "")?;
+    fs::write(lroot.join("__init__.py"), "")?;
+    fs::write(lroot.join("__main__.py"), "")?;
     let lossy_cfg = load_yaml(
         lroot,
         r#"
 lintp:
   config:
     .ts: "kebab-case"
+    .py: "snake-case"
     .dir: "kebab-case"
   ignore:
     - lintp.yml
@@ -543,12 +619,14 @@ lintp:
     let lossy_fix = apply_fixes(&lossy_results, false);
     assert!(
         lossy_fix.entries.is_empty(),
-        "dotted dirs and non-ASCII names must not be renamed: {:?}",
+        "dotted dirs, non-ASCII, and dunder files must not be renamed: {:?}",
         lossy_fix.entries
     );
-    assert_eq!(lossy_fix.unfixable.len(), 2);
+    assert_eq!(lossy_fix.unfixable.len(), 4);
     assert!(lroot.join("MyApp.Tests").is_dir());
     assert!(lroot.join("CaféMenu.ts").is_file());
+    assert!(lroot.join("__init__.py").is_file());
+    assert!(lroot.join("__main__.py").is_file());
 
     // 5. Directory rules with filesystem checks (`exists()`):
     //    - `kebab-case && !exists("*.tmp")` must NOT fix `BadTmpDir/` containing `a.tmp`.
