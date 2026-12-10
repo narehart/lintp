@@ -476,6 +476,20 @@ fn test_suggest_case_rename_covers_all_builtin_conventions() {
     // Dotfiles, empty names, non-case matchers, and already-conforming names return None.
     assert_eq!(suggest_case_rename(".codex", "", true, "kebab-case"), None);
     assert_eq!(suggest_case_rename("", "ts", false, "kebab-case"), None);
+    // Compound dotted stems must not have dots turned into hyphens/underscores.
+    assert_eq!(
+        suggest_case_rename("index.d", "ts", false, "kebab-case"),
+        None
+    );
+    assert_eq!(
+        suggest_case_rename("user.test", "ts", false, "kebab-case"),
+        None
+    );
+    assert_eq!(
+        suggest_case_rename("vite.config", "ts", false, "kebab-case"),
+        None
+    );
+    assert_eq!(suggest_case_rename("v1.0", "", true, "kebab-case"), None);
     assert_eq!(
         suggest_case_rename("BadName", "ts", false, "custom-matcher"),
         None

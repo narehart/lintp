@@ -62,7 +62,9 @@ pub fn builtin_matcher_defs() -> &'static [(&'static str, &'static str)] {
 /// Suggest a conforming filename when `basename` fails one of the built-in
 /// naming-convention matchers (`kebab-case`, `snake-case`, `camelCase`,
 /// `PascalCase`, `SCREAMING_SNAKE_CASE`, etc.). Returns `None` for dotfiles,
-/// non-case matchers, or inputs that cannot be converted into a valid name.
+/// basenames containing dots (such as `index.d.ts`, `user.test.ts`, or
+/// `vite.config.ts`), non-case matchers, or inputs that cannot be converted
+/// into a valid name.
 #[must_use]
 pub fn suggest_case_rename(
     basename: &str,
@@ -70,7 +72,7 @@ pub fn suggest_case_rename(
     is_dir: bool,
     matcher_name: &str,
 ) -> Option<String> {
-    if basename.is_empty() || basename.starts_with('.') {
+    if basename.is_empty() || basename.contains('.') {
         return None;
     }
 

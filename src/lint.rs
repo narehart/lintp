@@ -552,6 +552,7 @@ pub fn explain_path_with_gitignore(
             let (eval_result, suggestion, traces) = evaluate_rule_entry(
                 target,
                 &eval_path,
+                &rel_path,
                 &name,
                 is_dir,
                 root,
@@ -559,6 +560,7 @@ pub fn explain_path_with_gitignore(
                 key,
                 entry,
                 config,
+                &compiled.path_rules,
                 true,
                 &mut caches,
             )
@@ -752,7 +754,19 @@ fn check_single_path(
     };
 
     evaluate_rule_entry(
-        path, eval_path, name, is_dir, root_dir, scope, rule_key, entry, config, false, caches,
+        path,
+        eval_path,
+        rel_path,
+        name,
+        is_dir,
+        root_dir,
+        scope,
+        rule_key,
+        entry,
+        config,
+        path_rule_patterns,
+        false,
+        caches,
     )
     .map(|(result, _, _)| result)
     .map_err(|e| crate::Error::Dsl(format!("{e:#}")))
@@ -794,25 +808,16 @@ impl<'a> ExtractedVars<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn evaluate_rule_entry(
-    path: &Path,
-    eval_path: &Path,
-    name: &str,
+fn build_eval_context<'a>(
+    name: &'a str,
+    extracted: &'a ExtractedVars<'a>,
+    path: &'a Path,
     is_dir: bool,
-    root_dir: &Path,
-    scope: Option<&str>,
-    rule_key: &str,
-    entry: &RuleEntry,
-    config: &ParsedConfig,
-    collect_traces: bool,
-    caches: &mut LintCaches,
-) -> Result<(LintResult, Option<String>, Vec<MatcherTrace>)> {
-    let extracted = ExtractedVars::from_path(eval_path);
-    let rule_str = &entry.rule;
-    caches.ensure_rule_parsed(rule_str)?;
-    let rule_expr = caches.get_rule_expr(rule_str);
-
-    let context = EvalContext {
+    root_dir: &'a Path,
+    config: &'a ParsedConfig,
+    caches: &'a LintCaches<'a>,
+) -> EvalContext<'a> {
+    EvalContext {
         vars: EvalVars::File {
             name,
             path: &extracted.path,
@@ -829,7 +834,30 @@ fn evaluate_rule_entry(
         dir_cache: Some(&caches.dirs),
         regex_cache: Some(&caches.regex),
         glob_cache: Some(&caches.globs),
-    };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_rule_entry(
+    path: &Path,
+    eval_path: &Path,
+    rel_path: &Path,
+    name: &str,
+    is_dir: bool,
+    root_dir: &Path,
+    scope: Option<&str>,
+    rule_key: &str,
+    entry: &RuleEntry,
+    config: &ParsedConfig,
+    path_rule_patterns: &[(Pattern, &HashMap<String, RuleEntry>)],
+    collect_traces: bool,
+    caches: &mut LintCaches,
+) -> Result<(LintResult, Option<String>, Vec<MatcherTrace>)> {
+    let extracted = ExtractedVars::from_path(eval_path);
+    let rule_str = &entry.rule;
+    caches.ensure_rule_parsed(rule_str)?;
+    let rule_expr = caches.get_rule_expr(rule_str);
+    let context = build_eval_context(name, &extracted, path, is_dir, root_dir, config, caches);
 
     let value = evaluate_impl(rule_expr, &context)
         .with_context(|| format!("Error evaluating rule '{rule_key}' on '{}'", path.display()))?;
@@ -851,13 +879,26 @@ fn evaluate_rule_entry(
             if let Some(failed) = format_failed_conjuncts(&failed_exprs) {
                 let _ = write!(message, " (failed: {failed})");
             }
-            let suggestion = suggest_rename_for_failure(
+            let raw_candidates = collect_rename_candidates(
                 rule_expr,
                 &failed_exprs,
                 &extracted.basename,
                 &extracted.ext,
                 is_dir,
             );
+            let suggestion = raw_candidates.into_iter().find(|candidate| {
+                candidate_satisfies_config(
+                    path,
+                    eval_path,
+                    rel_path,
+                    candidate,
+                    is_dir,
+                    root_dir,
+                    config,
+                    path_rule_patterns,
+                    caches,
+                )
+            });
             if let Some(ref suggested) = suggestion {
                 let _ = write!(message, " (e.g. {suggested})");
             }
@@ -974,26 +1015,80 @@ fn format_failed_conjuncts(failed: &[&Expression]) -> Option<String> {
     }
 }
 
-fn suggest_rename_for_failure(
+fn collect_rename_candidates(
     rule_expr: &Expression,
     failed: &[&Expression],
     basename: &str,
     ext: &str,
     is_dir: bool,
-) -> Option<String> {
-    if let Expression::Reference(name) = rule_expr {
-        if let Some(s) = suggest_case_rename(basename, ext, is_dir, name) {
-            return Some(s);
-        }
-    }
-    for expr in failed {
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_from = |expr: &Expression| {
         if let Expression::Reference(name) = expr {
             if let Some(s) = suggest_case_rename(basename, ext, is_dir, name) {
-                return Some(s);
+                if !out.contains(&s) {
+                    out.push(s);
+                }
             }
         }
+    };
+    push_from(rule_expr);
+    for expr in failed {
+        push_from(expr);
     }
-    None
+    out
+}
+
+fn replace_file_name(path: &Path, new_name: &str) -> PathBuf {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(new_name),
+        _ => PathBuf::from(new_name),
+    }
+}
+
+/// Verify that renaming `path` to `suggested_name` actually satisfies the
+/// effective rule in `config` (honoring all `&&` conjuncts, user-overridden
+/// custom matchers, and path scopes).
+#[allow(clippy::too_many_arguments)]
+fn candidate_satisfies_config(
+    path: &Path,
+    eval_path: &Path,
+    rel_path: &Path,
+    suggested_name: &str,
+    is_dir: bool,
+    root_dir: &Path,
+    config: &ParsedConfig,
+    path_rule_patterns: &[(Pattern, &HashMap<String, RuleEntry>)],
+    caches: &mut LintCaches,
+) -> bool {
+    let candidate_rel = replace_file_name(rel_path, suggested_name);
+    let Some((_, _, entry)) = find_matching_rule(
+        &candidate_rel,
+        suggested_name,
+        is_dir,
+        &config.raw.lintp.config.global_rules,
+        path_rule_patterns,
+    ) else {
+        return true;
+    };
+
+    if caches.ensure_rule_parsed(&entry.rule).is_err() {
+        return false;
+    }
+    let rule_expr = caches.get_rule_expr(&entry.rule);
+    let candidate_path = replace_file_name(path, suggested_name);
+    let candidate_eval = replace_file_name(eval_path, suggested_name);
+    let extracted = ExtractedVars::from_path(&candidate_eval);
+    let context = build_eval_context(
+        suggested_name,
+        &extracted,
+        &candidate_path,
+        is_dir,
+        root_dir,
+        config,
+        caches,
+    );
+    matches!(evaluate_impl(rule_expr, &context), Ok(Value::Boolean(true)))
 }
 
 fn collect_conjuncts<'a>(expr: &'a Expression, out: &mut Vec<&'a Expression>) {
@@ -1052,10 +1147,7 @@ pub fn apply_fixes(results: &[LintResult], dry_run: bool) -> FixReport {
     let mut tmp_counter: usize = 0;
 
     for (from, rule, suggested) in fixable {
-        let to = match from.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent.join(suggested),
-            _ => PathBuf::from(suggested),
-        };
+        let to = replace_file_name(from, suggested);
         let to_folded = to.to_string_lossy().to_lowercase();
         let case_only = is_case_only_rename(from, &to);
 

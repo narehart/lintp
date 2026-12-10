@@ -436,3 +436,91 @@ lintp:
     );
     Ok(())
 }
+
+#[test]
+fn test_fix_skips_dotted_stems_unsatisfied_compound_rules_and_overridden_matchers() -> Result<()> {
+    // 1. Dotted stems (index.d.ts, user.test.ts, vite.config.ts) must never get
+    //    suggestions or be renamed by --fix.
+    let dotted_dir = tempdir()?;
+    let root = dotted_dir.path();
+    fs::write(root.join("index.d.ts"), "")?;
+    fs::write(root.join("user.test.ts"), "")?;
+    fs::write(root.join("vite.config.ts"), "")?;
+    let dotted_cfg = load_yaml(
+        root,
+        r#"
+lintp:
+  config:
+    .ts: "kebab-case"
+  ignore:
+    - lintp.yml
+"#,
+    )?;
+    let dotted_results = run_lint_paths(root, &[root.to_path_buf()], &dotted_cfg, false)?;
+    let dotted_fix = apply_fixes(&dotted_results, false);
+    assert!(
+        dotted_fix.entries.is_empty(),
+        "dotted stems must not be renamed: {:?}",
+        dotted_fix.entries
+    );
+    assert_eq!(dotted_fix.unfixable.len(), 3);
+    assert!(root.join("index.d.ts").exists());
+    assert!(root.join("user.test.ts").exists());
+    assert!(root.join("vite.config.ts").exists());
+
+    // 2. Compound rule `kebab-case && !contains($NAME, "temp")`:
+    //    `TempFile.ts` -> `temp-file.ts` still violates `!contains($NAME, "temp")`,
+    //    so it must NOT be suggested or renamed; `GoodName.ts` -> `good-name.ts`
+    //    satisfies the full rule and IS renamed.
+    let compound_dir = tempdir()?;
+    let croot = compound_dir.path();
+    fs::write(croot.join("TempFile.ts"), "")?;
+    fs::write(croot.join("GoodName.ts"), "")?;
+    let compound_cfg = load_yaml(
+        croot,
+        r#"
+lintp:
+  config:
+    .ts: 'kebab-case && !contains($NAME, "temp")'
+  ignore:
+    - lintp.yml
+"#,
+    )?;
+    let compound_results = run_lint_paths(croot, &[croot.to_path_buf()], &compound_cfg, false)?;
+    let compound_fix = apply_fixes(&compound_results, false);
+    assert_eq!(compound_fix.entries.len(), 1);
+    assert_eq!(compound_fix.entries[0].status, FixStatus::Renamed);
+    assert_eq!(compound_fix.unfixable.len(), 1);
+    assert!(croot.join("TempFile.ts").exists());
+    assert!(!croot.join("temp-file.ts").exists());
+    assert!(croot.join("good-name.ts").exists());
+
+    // 3. User-overridden `kebab-case` requiring an `app-` prefix:
+    //    `BadFile.ts` -> `bad-file.ts` does NOT satisfy the overridden matcher
+    //    so it is left unfixable; `AppWidget.ts` -> `app-widget.ts` DOES satisfy
+    //    it and is renamed.
+    let override_dir = tempdir()?;
+    let oroot = override_dir.path();
+    fs::write(oroot.join("BadFile.ts"), "")?;
+    fs::write(oroot.join("AppWidget.ts"), "")?;
+    let override_cfg = load_yaml(
+        oroot,
+        r#"
+lintp:
+  custom-matchers:
+    kebab-case: "matches($BASENAME, /^app-[a-z-]+$/)"
+  config:
+    .ts: "kebab-case"
+  ignore:
+    - lintp.yml
+"#,
+    )?;
+    let override_results = run_lint_paths(oroot, &[oroot.to_path_buf()], &override_cfg, false)?;
+    let override_fix = apply_fixes(&override_results, false);
+    assert_eq!(override_fix.entries.len(), 1);
+    assert_eq!(override_fix.unfixable.len(), 1);
+    assert!(oroot.join("BadFile.ts").exists());
+    assert!(oroot.join("app-widget.ts").exists());
+
+    Ok(())
+}
