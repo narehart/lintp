@@ -663,11 +663,16 @@ fn run() -> Result<CliOutcome> {
     };
 
     let started = Instant::now();
-    let results = if is_git_mode {
-        lint::run_lint_exact_paths(&root, &lint_targets, &config, cli.respect_gitignore)?
-    } else {
-        lint::run_lint_paths(&root, &lint_targets, &config, cli.respect_gitignore)?
-    };
+    let results = lint::run_lint_with_options(
+        &root,
+        &lint_targets,
+        &config,
+        lint::LintOptions {
+            respect_gitignore: cli.respect_gitignore,
+            recurse_dirs: !is_git_mode,
+            verbose: false,
+        },
+    )?;
     let elapsed = started.elapsed();
 
     if cli.fix {

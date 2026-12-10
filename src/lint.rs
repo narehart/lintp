@@ -278,7 +278,39 @@ pub fn run_lint(
         dir
     };
 
-    run_lint_internal(root, &[dir.to_path_buf()], config, false, verbose, true)
+    run_lint_with_options(
+        root,
+        &[dir.to_path_buf()],
+        config,
+        LintOptions {
+            respect_gitignore: false,
+            recurse_dirs: true,
+            verbose,
+        },
+    )
+}
+
+/// Options controlling how [`run_lint_with_options`] walks and filters targets.
+#[derive(Copy, Clone, Debug)]
+pub struct LintOptions {
+    /// Also apply `.gitignore` files and `.git/info/exclude`.
+    pub respect_gitignore: bool,
+    /// When `true`, directory targets are walked recursively; when `false`,
+    /// directory targets are checked directly against `.dir` rules without
+    /// descending into their children.
+    pub recurse_dirs: bool,
+    /// Print each checked path to stdout as it is visited.
+    pub verbose: bool,
+}
+
+impl Default for LintOptions {
+    fn default() -> Self {
+        Self {
+            respect_gitignore: false,
+            recurse_dirs: true,
+            verbose: false,
+        }
+    }
 }
 
 /// Lint one or more files or directories (`targets`) anchored at project `root`
@@ -298,38 +330,37 @@ pub fn run_lint_paths(
     config: &ParsedConfig,
     respect_gitignore: bool,
 ) -> std::result::Result<Vec<LintResult>, crate::Error> {
-    run_lint_internal(root, targets, config, respect_gitignore, false, true)
+    run_lint_with_options(
+        root,
+        targets,
+        config,
+        LintOptions {
+            respect_gitignore,
+            ..LintOptions::default()
+        },
+    )
 }
 
-/// Lint each path in `targets` directly against `config` without recursing
-/// into directory entries (used by `--staged` and `--diff` so changed files
-/// and their ancestor directories are checked without walking untouched
-/// sibling files).
+/// Lint `targets` anchored at project `root` with explicit [`LintOptions`]
+/// (e.g. `recurse_dirs: false` for `--staged` / `--diff` so changed files and
+/// their ancestor directories are checked without walking untouched siblings).
 ///
 /// # Errors
 ///
 /// Same error conditions as [`run_lint`].
-pub fn run_lint_exact_paths(
+pub fn run_lint_with_options(
     root: &Path,
     targets: &[PathBuf],
     config: &ParsedConfig,
-    respect_gitignore: bool,
+    options: LintOptions,
 ) -> std::result::Result<Vec<LintResult>, crate::Error> {
-    run_lint_internal(root, targets, config, respect_gitignore, false, false)
-}
-
-fn run_lint_internal(
-    root: &Path,
-    targets: &[PathBuf],
-    config: &ParsedConfig,
-    respect_gitignore: bool,
-    verbose: bool,
-    recurse_dirs: bool,
-) -> std::result::Result<Vec<LintResult>, crate::Error> {
-    let gitignore_root = (respect_gitignore || config.raw.lintp.respect_gitignore).then_some(root);
+    let gitignore_root =
+        (options.respect_gitignore || config.raw.lintp.respect_gitignore).then_some(root);
     let compiled = CompiledMatchers::compile(config, gitignore_root)?;
     let mut caches = LintCaches::new(&config.parsed_rules);
     let mut results = Vec::new();
+    let verbose = options.verbose;
+    let recurse_dirs = options.recurse_dirs;
 
     for target in targets {
         let is_dir = std::fs::metadata(target).is_ok_and(|meta| meta.is_dir());

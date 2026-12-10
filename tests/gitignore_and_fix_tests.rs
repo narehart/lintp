@@ -3,8 +3,8 @@
 use anyhow::Result;
 use lintp::config::{load_config, ParsedConfig};
 use lintp::lint::{
-    apply_fixes, explain_path_with_gitignore, run_lint_exact_paths, run_lint_paths, FixStatus,
-    LintResult,
+    apply_fixes, explain_path_with_gitignore, run_lint_paths, run_lint_with_options, FixStatus,
+    LintOptions, LintResult,
 };
 use std::fs;
 use std::path::Path;
@@ -222,7 +222,15 @@ lintp:
         root.join("src/BadDir"),
         root.join("src/BadDir/good-file.ts"),
     ];
-    let results = run_lint_exact_paths(root, &targets, &config, false)?;
+    let results = run_lint_with_options(
+        root,
+        &targets,
+        &config,
+        LintOptions {
+            recurse_dirs: false,
+            ..LintOptions::default()
+        },
+    )?;
     assert_eq!(results.len(), 3);
 
     let failures: Vec<_> = results
