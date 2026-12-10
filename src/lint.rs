@@ -1,7 +1,7 @@
 use anyhow::{Context as ErrorContext, Result};
 use glob::Pattern;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
@@ -13,12 +13,13 @@ use crate::dsl::evaluator::{
     GlobCache, RegexCache, Value,
 };
 use crate::dsl::parser::parse_expression;
+use crate::gitignore::GitignoreMatcher;
 use crate::util::forward_slashes_cow;
 
 /// Outcome of checking a single file or directory against its applicable
 /// rule.
 #[must_use]
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum LintResult {
     /// The path matched its applicable rule (or no rule applied to it).
     Success(PathBuf),
@@ -31,10 +32,55 @@ pub enum LintResult {
         /// The rule key that was applied (`.ts`, `.dir`, `.*`), or `"io"`
         /// when the path could not be read at all.
         rule: String,
+        /// The matching path-scope glob from `config:` (e.g. `"src/*"`), or
+        /// `None` when a global rule applied.
+        scope: Option<String>,
+        /// Concrete rename suggestion when a built-in case matcher failed
+        /// (e.g. `"bad-file.js"`), or `None` when no automatic rename applies.
+        suggestion: Option<String>,
         /// The configured message, or the rule expression, plus the
         /// `(failed: ...)` breakdown when the rule is a chain of `&&`.
         message: String,
     },
+}
+
+/// Outcome of attempting to auto-fix a single failing path with `--fix`.
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FixStatus {
+    /// The file or directory was renamed (or would be under `--dry-run`).
+    Renamed,
+    /// Skipped because the destination path already exists or collides with
+    /// another planned rename.
+    SkippedCollision,
+    /// Skipped because renaming failed on the filesystem.
+    Error(String),
+}
+
+/// Record of one planned or executed rename from [`apply_fixes`].
+#[must_use]
+#[derive(Debug, Clone)]
+pub struct FixEntry {
+    /// Original path before renaming.
+    pub from: PathBuf,
+    /// Destination path after renaming.
+    pub to: PathBuf,
+    /// Rule key that triggered the rename.
+    pub rule: String,
+    /// Whether the rename succeeded (or would succeed), collided, or errored.
+    pub status: FixStatus,
+}
+
+/// Summary of a `--fix` (or `--fix --dry-run`) pass over lint results.
+#[must_use]
+#[derive(Debug)]
+pub struct FixReport {
+    /// `true` when renames were previewed without modifying the filesystem.
+    pub dry_run: bool,
+    /// Every fixable violation that was renamed, previewed, skipped, or errored.
+    pub entries: Vec<FixEntry>,
+    /// Remaining failures that had no automatic rename suggestion.
+    pub unfixable: Vec<LintResult>,
 }
 
 /// Evaluated status of a named custom matcher referenced by a rule,
@@ -89,6 +135,7 @@ struct IgnoreRule {
 /// Compiled ignore and path-scope patterns prepared once per run.
 struct CompiledMatchers<'a> {
     ignore: Vec<IgnoreRule>,
+    gitignore: Option<GitignoreMatcher>,
     path_rules: Vec<(Pattern, &'a HashMap<String, RuleEntry>)>,
 }
 
@@ -97,7 +144,7 @@ impl<'a> CompiledMatchers<'a> {
         config: &'a ParsedConfig,
         gitignore_root: Option<&Path>,
     ) -> std::result::Result<Self, crate::Error> {
-        let mut ignore = config
+        let ignore = config
             .raw
             .lintp
             .ignore
@@ -116,9 +163,7 @@ impl<'a> CompiledMatchers<'a> {
             })
             .collect::<std::result::Result<Vec<IgnoreRule>, crate::Error>>()?;
 
-        if let Some(root) = gitignore_root {
-            load_gitignore_rules(root, &mut ignore);
-        }
+        let gitignore = gitignore_root.map(GitignoreMatcher::new);
 
         let mut path_rules: Vec<(Pattern, &HashMap<String, RuleEntry>)> = config
             .raw
@@ -144,37 +189,25 @@ impl<'a> CompiledMatchers<'a> {
             (a.as_str().len(), a.as_str()).cmp(&(b.as_str().len(), b.as_str()))
         });
 
-        Ok(Self { ignore, path_rules })
+        Ok(Self {
+            ignore,
+            gitignore,
+            path_rules,
+        })
     }
-}
 
-/// Parse `<root>/.gitignore` into [`IgnoreRule`] entries when `respect-gitignore`
-/// is enabled. Comments, blank lines, negation lines (`!`), and patterns that
-/// don't compile as simple globs are skipped quietly.
-fn load_gitignore_rules(root: &Path, out: &mut Vec<IgnoreRule>) {
-    let Ok(contents) = std::fs::read_to_string(root.join(".gitignore")) else {
-        return;
-    };
-
-    for line in contents.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
-            continue;
+    fn first_matching_ignore(
+        &self,
+        rel_path: &Path,
+        is_dir: bool,
+        check_ancestors: bool,
+    ) -> Option<String> {
+        if let Some(pat) = first_matching_ignore(rel_path, &self.ignore, check_ancestors) {
+            return Some(pat.as_str().to_string());
         }
-        let anchored_root = trimmed.starts_with('/');
-        let cleaned = trimmed
-            .trim_start_matches("./")
-            .trim_start_matches('/')
-            .trim_end_matches('/');
-        if cleaned.is_empty() {
-            continue;
-        }
-        if let Ok(pattern) = Pattern::new(cleaned) {
-            out.push(IgnoreRule {
-                anchored: anchored_root || cleaned.contains('/'),
-                pattern,
-            });
-        }
+        self.gitignore
+            .as_ref()
+            .and_then(|gi| gi.matched_rule(rel_path, is_dir, check_ancestors))
     }
 }
 
@@ -245,7 +278,7 @@ pub fn run_lint(
         dir
     };
 
-    run_lint_internal(root, &[dir.to_path_buf()], config, false, verbose)
+    run_lint_internal(root, &[dir.to_path_buf()], config, false, verbose, true)
 }
 
 /// Lint one or more files or directories (`targets`) anchored at project `root`
@@ -253,7 +286,8 @@ pub fn run_lint(
 /// `root` even when linting individual files (e.g. from `lint-staged`).
 ///
 /// When `respect_gitignore` or `config.raw.lintp.respect_gitignore` is true,
-/// patterns from `<root>/.gitignore` are applied alongside `ignore:`.
+/// patterns from `.gitignore` files (including nested `.gitignore` and
+/// `.git/info/exclude`) are applied alongside `ignore:`.
 ///
 /// # Errors
 ///
@@ -264,7 +298,24 @@ pub fn run_lint_paths(
     config: &ParsedConfig,
     respect_gitignore: bool,
 ) -> std::result::Result<Vec<LintResult>, crate::Error> {
-    run_lint_internal(root, targets, config, respect_gitignore, false)
+    run_lint_internal(root, targets, config, respect_gitignore, false, true)
+}
+
+/// Lint each path in `targets` directly against `config` without recursing
+/// into directory entries (used by `--staged` and `--diff` so changed files
+/// and their ancestor directories are checked without walking untouched
+/// sibling files).
+///
+/// # Errors
+///
+/// Same error conditions as [`run_lint`].
+pub fn run_lint_exact_paths(
+    root: &Path,
+    targets: &[PathBuf],
+    config: &ParsedConfig,
+    respect_gitignore: bool,
+) -> std::result::Result<Vec<LintResult>, crate::Error> {
+    run_lint_internal(root, targets, config, respect_gitignore, false, false)
 }
 
 fn run_lint_internal(
@@ -273,6 +324,7 @@ fn run_lint_internal(
     config: &ParsedConfig,
     respect_gitignore: bool,
     verbose: bool,
+    recurse_dirs: bool,
 ) -> std::result::Result<Vec<LintResult>, crate::Error> {
     let gitignore_root = (respect_gitignore || config.raw.lintp.respect_gitignore).then_some(root);
     let compiled = CompiledMatchers::compile(config, gitignore_root)?;
@@ -280,10 +332,14 @@ fn run_lint_internal(
     let mut results = Vec::new();
 
     for target in targets {
-        if std::fs::metadata(target).is_ok_and(|meta| meta.is_file()) {
+        let is_dir = std::fs::metadata(target).is_ok_and(|meta| meta.is_dir());
+        if !recurse_dirs || !is_dir {
             let name = path_file_name(target)?;
             let rel_path = compute_rel_path(root, target);
-            if first_matching_ignore(&rel_path, &compiled.ignore, true).is_some() {
+            if compiled
+                .first_matching_ignore(&rel_path, is_dir, true)
+                .is_some()
+            {
                 continue;
             }
             if verbose {
@@ -295,7 +351,7 @@ fn run_lint_internal(
                 &eval_path,
                 &rel_path,
                 &name,
-                false,
+                is_dir,
                 root,
                 config,
                 &compiled.path_rules,
@@ -319,7 +375,11 @@ fn run_lint_internal(
             .into_iter()
             .filter_entry(|e| {
                 let rel = compute_rel_path(walk_anchor, e.path());
-                first_matching_ignore(&rel, &compiled.ignore, false).is_none()
+                let entry_is_dir =
+                    e.file_type().is_dir() || (e.path_is_symlink() && e.path().is_dir());
+                compiled
+                    .first_matching_ignore(&rel, entry_is_dir, false)
+                    .is_none()
             })
         {
             let entry = match entry {
@@ -329,6 +389,8 @@ fn run_lint_internal(
                     results.push(LintResult::Failure {
                         path,
                         rule: "io".to_string(),
+                        scope: None,
+                        suggestion: None,
                         message: format!("Could not read: {e}"),
                     });
                     continue;
@@ -342,7 +404,7 @@ fn run_lint_internal(
             }
 
             let name = path_file_name(path)?;
-            let is_dir =
+            let entry_is_dir =
                 entry.file_type().is_dir() || (entry.path_is_symlink() && entry.path().is_dir());
             let eval_path = normalize_eval_path(path, &rel_path);
 
@@ -351,7 +413,7 @@ fn run_lint_internal(
                 &eval_path,
                 &rel_path,
                 &name,
-                is_dir,
+                entry_is_dir,
                 walk_anchor,
                 config,
                 &compiled.path_rules,
@@ -403,8 +465,7 @@ pub fn explain_path_with_gitignore(
     let exists = target.exists();
     let is_dir = target.is_dir();
 
-    let ignored_by =
-        first_matching_ignore(&rel_path, &compiled.ignore, true).map(|p| p.as_str().to_string());
+    let ignored_by = compiled.first_matching_ignore(&rel_path, is_dir, true);
 
     let extracted = ExtractedVars::from_path(&eval_path);
     let variables = vec![
@@ -450,6 +511,7 @@ pub fn explain_path_with_gitignore(
                 &name,
                 is_dir,
                 root,
+                scope,
                 key,
                 entry,
                 config,
@@ -635,7 +697,7 @@ fn check_single_path(
     path_rule_patterns: &[(Pattern, &HashMap<String, RuleEntry>)],
     caches: &mut LintCaches,
 ) -> std::result::Result<LintResult, crate::Error> {
-    let Some((_, rule_key, entry)) = find_matching_rule(
+    let Some((scope, rule_key, entry)) = find_matching_rule(
         rel_path,
         name,
         is_dir,
@@ -646,7 +708,7 @@ fn check_single_path(
     };
 
     evaluate_rule_entry(
-        path, eval_path, name, is_dir, root_dir, rule_key, entry, config, false, caches,
+        path, eval_path, name, is_dir, root_dir, scope, rule_key, entry, config, false, caches,
     )
     .map(|(result, _, _)| result)
     .map_err(|e| crate::Error::Dsl(format!("{e:#}")))
@@ -694,6 +756,7 @@ fn evaluate_rule_entry(
     name: &str,
     is_dir: bool,
     root_dir: &Path,
+    scope: Option<&str>,
     rule_key: &str,
     entry: &RuleEntry,
     config: &ParsedConfig,
@@ -758,6 +821,8 @@ fn evaluate_rule_entry(
                 LintResult::Failure {
                     path: path.to_path_buf(),
                     rule: rule_key.to_string(),
+                    scope: scope.map(ToString::to_string),
+                    suggestion: suggestion.clone(),
                     message,
                 },
                 suggestion,
@@ -768,6 +833,8 @@ fn evaluate_rule_entry(
             LintResult::Failure {
                 path: path.to_path_buf(),
                 rule: rule_key.to_string(),
+                scope: scope.map(ToString::to_string),
+                suggestion: None,
                 message: format!(
                     "Rule did not evaluate to a boolean (got {}): {rule_str}",
                     other.describe()
@@ -897,4 +964,156 @@ fn collect_conjuncts<'a>(expr: &'a Expression, out: &mut Vec<&'a Expression>) {
         }
         _ => out.push(expr),
     }
+}
+
+/// Rename failing files and directories that have a concrete case-conversion
+/// suggestion, ordered deepest-path-first so nested files rename before their
+/// parent directories.
+///
+/// Refuses to overwrite existing files or collide with another planned rename,
+/// and uses a two-step temporary rename for case-only renames so macOS and
+/// Windows case-insensitive filesystems update the on-disk casing reliably.
+pub fn apply_fixes(results: &[LintResult], dry_run: bool) -> FixReport {
+    let mut fixable: Vec<(&PathBuf, &str, &str)> = Vec::new();
+    let mut unfixable: Vec<LintResult> = Vec::new();
+
+    for result in results {
+        if let LintResult::Failure {
+            path,
+            rule,
+            suggestion,
+            ..
+        } = result
+        {
+            if let Some(suggested) = suggestion.as_deref() {
+                fixable.push((path, rule.as_str(), suggested));
+            } else {
+                unfixable.push(result.clone());
+            }
+        }
+    }
+
+    // Rename deepest entries first so files inside a renamed directory move
+    // before their parent directory's name changes.
+    fixable.sort_by(|(a, _, _), (b, _, _)| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| a.cmp(b))
+    });
+
+    let mut entries = Vec::with_capacity(fixable.len());
+    let mut claimed: HashSet<PathBuf> = HashSet::new();
+    let mut claimed_folded: HashSet<String> = HashSet::new();
+    let mut tmp_counter: usize = 0;
+
+    for (from, rule, suggested) in fixable {
+        let to = match from.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(suggested),
+            _ => PathBuf::from(suggested),
+        };
+        let to_folded = to.to_string_lossy().to_lowercase();
+        let case_only = is_case_only_rename(from, &to);
+
+        let collides = claimed.contains(&to)
+            || claimed_folded.contains(&to_folded)
+            || if case_only {
+                exact_name_exists_in_parent(&to)
+            } else {
+                to.exists()
+            };
+
+        if collides {
+            entries.push(FixEntry {
+                from: from.clone(),
+                to,
+                rule: rule.to_string(),
+                status: FixStatus::SkippedCollision,
+            });
+            continue;
+        }
+
+        let status = if dry_run {
+            claimed.insert(to.clone());
+            claimed_folded.insert(to_folded);
+            FixStatus::Renamed
+        } else {
+            tmp_counter += 1;
+            match rename_path(from, &to, case_only, tmp_counter) {
+                Ok(()) => {
+                    claimed.insert(to.clone());
+                    claimed_folded.insert(to_folded);
+                    FixStatus::Renamed
+                }
+                Err(e) => FixStatus::Error(e.to_string()),
+            }
+        };
+
+        entries.push(FixEntry {
+            from: from.clone(),
+            to,
+            rule: rule.to_string(),
+            status,
+        });
+    }
+
+    FixReport {
+        dry_run,
+        entries,
+        unfixable,
+    }
+}
+
+fn is_case_only_rename(from: &Path, to: &Path) -> bool {
+    if from.parent() != to.parent() {
+        return false;
+    }
+    let (Some(a), Some(b)) = (from.file_name(), to.file_name()) else {
+        return false;
+    };
+    a != b
+        && a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+/// Check whether an entry with the exact filename of `target` already exists
+/// in `target`'s parent directory (distinguishes real collisions from same-file
+/// case-only matches on case-insensitive filesystems).
+fn exact_name_exists_in_parent(target: &Path) -> bool {
+    let Some(expected) = target.file_name() else {
+        return false;
+    };
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return false;
+    };
+    entries.flatten().any(|entry| entry.file_name() == expected)
+}
+
+fn rename_path(from: &Path, to: &Path, case_only: bool, seq: usize) -> std::io::Result<()> {
+    if !case_only {
+        return std::fs::rename(from, to);
+    }
+    let parent = from
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let pid = std::process::id();
+    let mut attempt = seq;
+    let tmp = loop {
+        let candidate = parent.join(format!(".lintp-fix-tmp-{pid}-{attempt}"));
+        if !candidate.exists() {
+            break candidate;
+        }
+        attempt += 1;
+    };
+    std::fs::rename(from, &tmp)?;
+    if let Err(err) = std::fs::rename(&tmp, to) {
+        let _ = std::fs::rename(&tmp, from);
+        return Err(err);
+    }
+    Ok(())
 }

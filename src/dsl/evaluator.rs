@@ -53,6 +53,12 @@ pub fn builtin_matcher_names<'a>() -> impl Iterator<Item = &'a str> {
     BUILTIN_MATCHER_DEFS.iter().map(|(name, _)| *name)
 }
 
+/// Built-in `(name, regex_pattern)` definitions, used by `--list-matchers`
+/// and `--init` convention detection.
+pub fn builtin_matcher_defs() -> &'static [(&'static str, &'static str)] {
+    BUILTIN_MATCHER_DEFS
+}
+
 /// Suggest a conforming filename when `basename` fails one of the built-in
 /// naming-convention matchers (`kebab-case`, `snake-case`, `camelCase`,
 /// `PascalCase`, `SCREAMING_SNAKE_CASE`, etc.). Returns `None` for dotfiles,

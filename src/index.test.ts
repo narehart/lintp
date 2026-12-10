@@ -62,6 +62,7 @@ describe("index.ts", () => {
   });
 
   afterEach(() => {
+    delete process.env.LINTP_BINARY;
     vi.restoreAllMocks();
   });
 
@@ -401,6 +402,12 @@ describe("index.ts", () => {
       );
       expect(consoleError).toHaveBeenCalledWith(
         expect.stringContaining("musl-based distro")
+      );
+      expect(consoleError).toHaveBeenCalledWith(
+        expect.stringContaining("lintp-linux-x64-musl")
+      );
+      expect(consoleError).toHaveBeenCalledWith(
+        expect.stringContaining("LINTP_BINARY")
       );
       expect(consoleError).not.toHaveBeenCalledWith(
         expect.stringContaining("Binary not found at:")
@@ -755,6 +762,26 @@ describe("index.ts", () => {
 
       onSpy.mockRestore();
       processExit.mockRestore();
+    });
+  });
+
+  describe("ensureBinary with LINTP_BINARY", () => {
+    it("returns the explicit LINTP_BINARY path when it exists", async () => {
+      process.env.LINTP_BINARY = "/custom/path/to/lintp";
+      mockExistsSync.mockImplementation((p) => p === "/custom/path/to/lintp");
+
+      const { ensureBinary } = await import("./index");
+      await expect(ensureBinary()).resolves.toBe("/custom/path/to/lintp");
+    });
+
+    it("throws a clear error when LINTP_BINARY points to a missing file", async () => {
+      process.env.LINTP_BINARY = "/missing/lintp";
+      mockExistsSync.mockReturnValue(false);
+
+      const { ensureBinary } = await import("./index");
+      await expect(ensureBinary()).rejects.toThrow(
+        "LINTP_BINARY points to a missing file: /missing/lintp"
+      );
     });
   });
 

@@ -6,7 +6,7 @@ This document defines reusable patterns that are used throughout the lintp docum
 
 ### Case Conventions
 
-`kebab-case`, `snake-case` / `snake_case`, `camel-case` / `camelCase`, `pascal-case` / `PascalCase`, and `screaming-snake-case` / `SCREAMING_SNAKE_CASE` are **built in** — you can reference them directly in rules without defining them under `custom-matchers:`. Their equivalent regexes are shown below if you want to customize or override them:
+`kebab-case`, `snake-case` / `snake_case`, `camel-case` / `camelCase`, `pascal-case` / `PascalCase`, and `screaming-snake-case` / `SCREAMING_SNAKE_CASE` are **built in** — you can reference them directly in rules without defining them under `custom-matchers:`, and inspect them from the CLI with `lintp --list-matchers`. Their equivalent regexes are shown below if you want to customize or override them:
 
 ```yaml
 # kebab-case: lowercase with hyphens

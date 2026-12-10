@@ -214,6 +214,16 @@ export async function downloadBinary(url: string, dest: string): Promise<void> {
 }
 
 export async function ensureBinary(): Promise<string> {
+  // 0. Explicit binary override via LINTP_BINARY (useful for air-gapped CI,
+  // Nix/Homebrew installs, or testing a local build)
+  const override = process.env.LINTP_BINARY?.trim();
+  if (override) {
+    if (!existsSync(override)) {
+      throw new Error(`LINTP_BINARY points to a missing file: ${override}`);
+    }
+    return override;
+  }
+
   // 1. Platform package installed through optionalDependencies
   const installed = resolveInstalledBinary();
   if (installed) {
@@ -275,19 +285,20 @@ export function handleBinaryError(
 ): void {
   if (err.code === "ENOENT") {
     if (existsSync(binaryPath) && process.platform === "linux") {
-      // On musl-based distros (e.g. Alpine), spawning a glibc binary fails
-      // with ENOENT even though the file is right there on disk, which makes
-      // the generic "not found" message actively misleading.
+      // On Linux, spawning a binary linked against a missing dynamic loader
+      // (e.g. a glibc binary on Alpine/musl, or a cross-copied node_modules)
+      // fails with ENOENT even though the file is on disk.
       console.error(
         `Error: Binary exists at ${binaryPath} but could not be executed.`
       );
       console.error(
-        "This usually means you're on a musl-based distro (e.g. Alpine Linux), " +
-          "which cannot run lintp's glibc binaries."
+        "This usually indicates a libc/ABI mismatch (e.g. a glibc binary on a " +
+          "musl-based distro such as Alpine Linux, or node_modules copied from another OS/arch)."
       );
       console.error(
-        "Install a glibc compatibility layer (e.g. `apk add gcompat` or " +
-          "`libc6-compat`), or build from source via `cargo install lintp`."
+        "Reinstall on this host so npm picks the matching platform package " +
+          "(lintp-linux-x64-musl / lintp-linux-arm64-musl), set LINTP_BINARY to a " +
+          "local binary, or install via `cargo install lintp`."
       );
     } else {
       console.error(`Error: Binary not found at: ${binaryPath}`);

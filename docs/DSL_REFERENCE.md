@@ -4,7 +4,7 @@ Complete reference for the lintp Domain-Specific Language (DSL) used in configur
 
 ## Overview
 
-The lintp DSL is a powerful expression language for defining file and directory validation rules. It supports variables, operators, functions, and complex expressions that can be composed to create sophisticated validation logic.
+The lintp DSL is a powerful expression language for defining file and directory validation rules. It supports variables, operators, functions, and complex expressions that can be composed to create sophisticated validation logic. Run `lintp --list-matchers` at any time to print all built-in matchers, variables, functions, and any custom matchers defined in your config.
 
 ## Variables
 

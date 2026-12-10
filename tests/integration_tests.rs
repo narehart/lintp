@@ -875,3 +875,260 @@ fn test_root_siblings_strict_check_explain_traces_completions_and_git_diff() -> 
 
     Ok(())
 }
+
+/// Covers `--fix` / `--dry-run`, structured JSON `scope`/`suggestion`,
+/// multi-path `--explain`, `--list-matchers`, `--check-config --verbose`,
+/// smart `--init` inference, and `--staged` ancestor `.dir` + NUL-safe `-z` parsing.
+#[test]
+fn test_fix_list_matchers_multi_explain_smart_init_and_staged_dirs() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let binary_path = PathBuf::from(env!("CARGO_BIN_EXE_lintp"));
+
+    // 1. `--list-matchers` works without a config file (human & JSON).
+    let list_no_cfg = Command::new(&binary_path)
+        .current_dir(root)
+        .arg("--list-matchers")
+        .output()?;
+    assert!(list_no_cfg.status.success());
+    let list_out = String::from_utf8_lossy(&list_no_cfg.stdout);
+    assert!(list_out.contains("kebab-case"), "got: {list_out}");
+    assert!(list_out.contains("$BASENAME"), "got: {list_out}");
+    assert!(list_out.contains("siblings()"), "got: {list_out}");
+
+    // 2. Smart `--init` infers dominant camel-case from existing `.ts` files.
+    std::fs::write(root.join("tsconfig.json"), "{}\n")?;
+    std::fs::create_dir_all(root.join("src"))?;
+    std::fs::write(root.join("src/userService.ts"), "")?;
+    std::fs::write(root.join("src/authHelper.ts"), "")?;
+    std::fs::write(root.join("src/apiClient.ts"), "")?;
+
+    let smart_init = Command::new(&binary_path)
+        .current_dir(root)
+        .arg("--init")
+        .output()?;
+    assert!(smart_init.status.success());
+    let init_stdout = String::from_utf8_lossy(&smart_init.stdout);
+    assert!(
+        init_stdout.contains(".ts -> camel-case"),
+        "expected inferred camel-case in summary, got: {init_stdout}"
+    );
+    let generated_cfg = std::fs::read_to_string(root.join("lintp.yml"))?;
+    assert!(
+        generated_cfg.contains(".ts: \"camel-case\""),
+        "expected inferred .ts camel-case rule, got:\n{generated_cfg}"
+    );
+
+    // Replace lintp.yml with a scoped config for the remaining CLI tests.
+    std::fs::write(
+        root.join("lintp.yml"),
+        r#"lintp:
+  custom-matchers:
+    short-name: "count($BASENAME) >= 4"
+  config:
+    .ts: "kebab-case"
+    .dir: "kebab-case"
+    .py: "short-name"
+    "src/*":
+      .ts: "kebab-case"
+  ignore:
+    - lintp.yml
+    - tsconfig.json
+    - .git
+"#,
+    )?;
+
+    // 3. `--list-matchers` with config includes custom matchers (human & JSON).
+    let list_json = Command::new(&binary_path)
+        .current_dir(root)
+        .args(["--list-matchers", "--format", "json"])
+        .output()?;
+    assert!(list_json.status.success());
+    let list_parsed: serde_json::Value = serde_json::from_slice(&list_json.stdout)?;
+    assert_eq!(list_parsed["custom_matchers"][0]["name"], "short-name");
+    assert!(list_parsed["builtin_matchers"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|m| m["name"] == "kebab-case")));
+
+    // 4. `--check-config --verbose` prints effective config summary (human & JSON).
+    let verbose_human = Command::new(&binary_path)
+        .current_dir(root)
+        .args(["--check-config", "--verbose"])
+        .output()?;
+    assert!(verbose_human.status.success());
+    let vh_out = String::from_utf8_lossy(&verbose_human.stdout);
+    assert!(vh_out.contains("custom-matchers"), "got: {vh_out}");
+    assert!(vh_out.contains("path scopes"), "got: {vh_out}");
+    assert!(vh_out.contains("src/*"), "got: {vh_out}");
+
+    let verbose_json = Command::new(&binary_path)
+        .current_dir(root)
+        .args(["--check-config", "--verbose", "--format", "json"])
+        .output()?;
+    assert!(verbose_json.status.success());
+    let vj_parsed: serde_json::Value = serde_json::from_slice(&verbose_json.stdout)?;
+    assert_eq!(vj_parsed["summary"]["path_scopes"][0], "src/*");
+    assert_eq!(vj_parsed["summary"]["custom_matchers"][0], "short-name");
+
+    // 5. Structured `--format json` exposes `scope` and `suggestion`.
+    let json_run = Command::new(&binary_path)
+        .current_dir(root)
+        .args(["--format", "json"])
+        .output()?;
+    assert_eq!(json_run.status.code(), Some(1));
+    let json_parsed: serde_json::Value = serde_json::from_slice(&json_run.stdout)?;
+    let results = json_parsed["results"].as_array().expect("results array");
+    let user_service = results
+        .iter()
+        .find(|r| {
+            r["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("userService.ts"))
+        })
+        .expect("userService.ts failure");
+    assert_eq!(user_service["scope"], "src/*");
+    assert_eq!(user_service["suggestion"], "user-service.ts");
+
+    // 6. Multi-path `--explain` (human & JSON array).
+    std::fs::write(root.join("src/good-file.ts"), "")?;
+    let multi_explain = Command::new(&binary_path)
+        .current_dir(root)
+        .args([
+            "--explain",
+            "src/good-file.ts",
+            "src/userService.ts",
+            "--format",
+            "json",
+        ])
+        .output()?;
+    assert_eq!(multi_explain.status.code(), Some(1));
+    let explain_arr: serde_json::Value = serde_json::from_slice(&multi_explain.stdout)?;
+    assert_eq!(explain_arr.as_array().map(Vec::len), Some(2));
+    assert_eq!(explain_arr[0]["result"]["status"], "success");
+    assert_eq!(explain_arr[1]["result"]["status"], "failure");
+
+    let multi_human = Command::new(&binary_path)
+        .current_dir(root)
+        .args(["--explain", "src/good-file.ts", "src/userService.ts"])
+        .output()?;
+    assert_eq!(multi_human.status.code(), Some(1));
+    let mh_out = String::from_utf8_lossy(&multi_human.stdout);
+    assert!(mh_out.contains("✓ pass"), "got: {mh_out}");
+    assert!(mh_out.contains("✗ fail"), "got: {mh_out}");
+
+    // 7. `--fix --dry-run` previews without modifying disk (human, JSON, github).
+    std::fs::write(root.join("src/a.py"), "")?;
+    let dry_human = Command::new(&binary_path)
+        .current_dir(root)
+        .args(["--fix", "--dry-run"])
+        .output()?;
+    assert_eq!(dry_human.status.code(), Some(1));
+    let dry_out = String::from_utf8_lossy(&dry_human.stdout);
+    assert!(dry_out.contains("dry run"), "got: {dry_out}");
+    assert!(root.join("src/userService.ts").exists());
+
+    let dry_json = Command::new(&binary_path)
+        .current_dir(root)
+        .args(["--fix", "--dry-run", "--format", "json"])
+        .output()?;
+    assert_eq!(dry_json.status.code(), Some(1));
+    let dry_parsed: serde_json::Value = serde_json::from_slice(&dry_json.stdout)?;
+    assert_eq!(dry_parsed["dry_run"], true);
+    assert_eq!(dry_parsed["summary"]["renamed"], 3);
+    assert_eq!(dry_parsed["summary"]["unfixable"], 1);
+
+    let dry_gh = Command::new(&binary_path)
+        .current_dir(root)
+        .args(["--fix", "--dry-run", "--format", "github"])
+        .output()?;
+    assert_eq!(dry_gh.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&dry_gh.stdout).contains("::error file="));
+
+    // 8. Real `--fix` renames all 3 TS files; exits 1 because `a.py` is unfixable.
+    let fix_partial = Command::new(&binary_path)
+        .current_dir(root)
+        .arg("--fix")
+        .output()?;
+    assert_eq!(fix_partial.status.code(), Some(1));
+    assert!(root.join("src/user-service.ts").exists());
+    assert!(root.join("src/auth-helper.ts").exists());
+    assert!(root.join("src/api-client.ts").exists());
+
+    // Remove unfixable `a.py` and confirm `--fix` exits 0 ("Nothing to fix").
+    std::fs::remove_file(root.join("src/a.py"))?;
+    let fix_clean = Command::new(&binary_path)
+        .current_dir(root)
+        .arg("--fix")
+        .output()?;
+    assert!(fix_clean.status.success());
+    assert!(String::from_utf8_lossy(&fix_clean.stdout).contains("Nothing to fix"));
+
+    // 9. `--staged` checks ancestor `.dir` rules AND handles spaces + Unicode (`-z`).
+    assert!(Command::new("git")
+        .current_dir(root)
+        .arg("init")
+        .output()?
+        .status
+        .success());
+    let _ = Command::new("git")
+        .current_dir(root)
+        .args(["config", "user.email", "test@example.com"])
+        .output()?;
+    let _ = Command::new("git")
+        .current_dir(root)
+        .args(["config", "user.name", "Test"])
+        .output()?;
+    let _ = Command::new("git")
+        .current_dir(root)
+        .args(["add", "."])
+        .output()?;
+    assert!(Command::new("git")
+        .current_dir(root)
+        .args(["commit", "--no-gpg-sign", "-m", "chore: initial"])
+        .output()?
+        .status
+        .success());
+
+    // Add a valid file inside a BAD directory + an untracked bad sibling outside it.
+    std::fs::write(root.join("src/UntrackedBad.ts"), "")?;
+    std::fs::create_dir_all(root.join("src/BadDir"))?;
+    std::fs::write(root.join("src/BadDir/good-child.ts"), "")?;
+    let _ = Command::new("git")
+        .current_dir(root)
+        .args(["add", "src/BadDir/good-child.ts"])
+        .output()?;
+
+    let staged_dir_fail = Command::new(&binary_path)
+        .current_dir(root)
+        .arg("--staged")
+        .output()?;
+    assert_eq!(staged_dir_fail.status.code(), Some(1));
+    let staged_out = String::from_utf8_lossy(&staged_dir_fail.stdout);
+    assert!(
+        staged_out.contains("src/BadDir"),
+        "expected --staged to catch BadDir .dir violation, got: {staged_out}"
+    );
+    assert!(
+        !staged_out.contains("UntrackedBad.ts"),
+        "must not walk untouched siblings in src/: {staged_out}"
+    );
+
+    // Stage a file with spaces & non-ASCII characters (git would C-escape without `-z`).
+    std::fs::write(root.join("src/café file.ts"), "")?;
+    let _ = Command::new("git")
+        .current_dir(root)
+        .args(["add", "src/café file.ts"])
+        .output()?;
+    let staged_unicode = Command::new(&binary_path)
+        .current_dir(root)
+        .arg("--staged")
+        .output()?;
+    assert_eq!(staged_unicode.status.code(), Some(1));
+    let unicode_out = String::from_utf8_lossy(&staged_unicode.stdout);
+    assert!(
+        unicode_out.contains("café file.ts"),
+        "expected NUL-safe git parsing for Unicode/spaced filename, got: {unicode_out}"
+    );
+
+    Ok(())
+}
