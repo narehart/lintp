@@ -53,7 +53,7 @@ Use [pre-commit](https://pre-commit.com/) with the hooks shipped in `.pre-commit
 ```yaml title=".pre-commit-config.yaml"
 repos:
   - repo: https://github.com/narehart/lintp
-    rev: v0.12.1
+    rev: v0.13.0 # or latest tag (>= v0.13.0)
     hooks:
       - id: lintp-staged # checks staged files and their ancestor directories
 ```
@@ -261,7 +261,7 @@ Exit code `0` when everything passes, `1` on lint violations (or unfixed/dry-run
 `lintp --fix` safely renames files and directories whose failing rule has a built-in case suggestion (`kebab-case`, `snake-case`, `camel-case`, `pascal-case`, `screaming-snake-case`):
 
 - Renames deepest paths first so nested files move before their parent directory.
-- Uses a two-step temporary rename for case-only renames (e.g. `BadFile.js` → `badfile.js`) so macOS and Windows filesystems update casing reliably.
+- Uses a two-step temporary rename for case-only renames (e.g. `BadFile.js` → `badFile.js`) so macOS and Windows filesystems update casing reliably.
 - Refuses to overwrite existing targets or colliding renames (reported as skipped).
 - Preview planned renames without touching disk via `lintp --fix --dry-run`.
 

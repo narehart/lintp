@@ -3,8 +3,8 @@
 use anyhow::Result;
 use lintp::config::{load_config, ParsedConfig};
 use lintp::lint::{
-    apply_fixes, explain_path_with_gitignore, run_lint_paths, run_lint_with_options, FixStatus,
-    LintOptions, LintResult,
+    apply_fixes, explain_path_with_gitignore, run_lint, run_lint_paths, run_lint_with_options,
+    FixStatus, LintOptions, LintResult,
 };
 use std::fs;
 use std::path::Path;
@@ -170,19 +170,21 @@ lintp:
 }
 
 #[test]
-fn test_gitignore_worktree_gitdir_file() -> Result<()> {
+fn test_gitignore_worktree_gitdir_and_commondir() -> Result<()> {
     let temp = tempdir()?;
     let root = temp.path();
 
-    // Simulate a git worktree where `.git` is a file pointing to a real gitdir.
-    let gitdir = root.join("actual-gitdir");
-    fs::create_dir_all(gitdir.join("info"))?;
-    fs::write(gitdir.join("info/exclude"), "WorktreeSkip.ts\n")?;
-    fs::write(root.join(".git"), "gitdir: actual-gitdir\n")?;
-    fs::write(root.join("WorktreeSkip.ts"), "")?;
+    // 1. Submodule-style `.git` file without `commondir` reads `<gitdir>/info/exclude`.
+    let submodule_root = root.join("submodule");
+    let submodule_gitdir = root.join("actual-gitdir");
+    fs::create_dir_all(&submodule_root)?;
+    fs::create_dir_all(submodule_gitdir.join("info"))?;
+    fs::write(submodule_gitdir.join("info/exclude"), "SubmoduleSkip.ts\n")?;
+    fs::write(submodule_root.join(".git"), "gitdir: ../actual-gitdir\n")?;
+    fs::write(submodule_root.join("SubmoduleSkip.ts"), "")?;
 
     let config = load_yaml(
-        root,
+        &submodule_root,
         r#"
 lintp:
   respect-gitignore: true
@@ -191,10 +193,80 @@ lintp:
 "#,
     )?;
 
-    let exp = explain_path_with_gitignore(root, &root.join("WorktreeSkip.ts"), &config, false)?;
+    let exp = explain_path_with_gitignore(
+        &submodule_root,
+        &submodule_root.join("SubmoduleSkip.ts"),
+        &config,
+        false,
+    )?;
     assert_eq!(
         exp.ignored_by.as_deref(),
+        Some(".git/info/exclude: SubmoduleSkip.ts")
+    );
+
+    // 2. Linked git worktree: `.git` points to `main/.git/worktrees/wt1`, whose
+    //    `commondir` points back (`../..`) to `main/.git` where `info/exclude` lives.
+    let common_git = root.join("main-repo/.git");
+    let wt_gitdir = common_git.join("worktrees/wt1");
+    let wt_root = root.join("wt1");
+    fs::create_dir_all(common_git.join("info"))?;
+    fs::create_dir_all(&wt_gitdir)?;
+    fs::create_dir_all(&wt_root)?;
+    fs::write(common_git.join("info/exclude"), "WorktreeSkip.ts\n")?;
+    fs::write(wt_gitdir.join("commondir"), "../..\n")?;
+    fs::write(
+        wt_root.join(".git"),
+        format!("gitdir: {}\n", wt_gitdir.display()),
+    )?;
+    fs::write(wt_root.join("WorktreeSkip.ts"), "")?;
+
+    let wt_exp =
+        explain_path_with_gitignore(&wt_root, &wt_root.join("WorktreeSkip.ts"), &config, false)?;
+    assert_eq!(
+        wt_exp.ignored_by.as_deref(),
         Some(".git/info/exclude: WorktreeSkip.ts")
+    );
+    Ok(())
+}
+
+#[test]
+fn test_missing_target_reports_io_failure() -> Result<()> {
+    let temp = tempdir()?;
+    let root = temp.path();
+    let config = load_yaml(
+        root,
+        r#"
+lintp:
+  config:
+    .ts: "kebab-case"
+"#,
+    )?;
+
+    let missing = root.join("does-not-exist.ts");
+    let recursive = run_lint(&missing, &config, false)?;
+    assert!(
+        matches!(
+            recursive.as_slice(),
+            [LintResult::Failure { rule, .. }] if rule == "io"
+        ),
+        "expected io failure for missing target in run_lint, got: {recursive:?}"
+    );
+
+    let exact = run_lint_with_options(
+        root,
+        std::slice::from_ref(&missing),
+        &config,
+        LintOptions {
+            recurse_dirs: false,
+            ..LintOptions::default()
+        },
+    )?;
+    assert!(
+        matches!(
+            exact.as_slice(),
+            [LintResult::Failure { rule, .. }] if rule == "io"
+        ),
+        "expected io failure for missing target in exact mode, got: {exact:?}"
     );
     Ok(())
 }
@@ -327,5 +399,40 @@ lintp:
         .count();
     assert_eq!(dup_skipped, 1);
 
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn test_apply_fixes_refuses_to_overwrite_dangling_symlink() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempdir()?;
+    let root = temp.path();
+    let src = root.join("foo_bar.ts");
+    let dangling = root.join("foo-bar.ts");
+    fs::write(&src, "keep me")?;
+    symlink(root.join("nonexistent-target.ts"), &dangling)?;
+
+    let config = load_yaml(
+        root,
+        r#"
+lintp:
+  config:
+    .ts: "kebab-case"
+  ignore:
+    - lintp.yml
+"#,
+    )?;
+    let results = run_lint_paths(root, std::slice::from_ref(&src), &config, false)?;
+    let report = apply_fixes(&results, false);
+
+    assert_eq!(report.entries.len(), 1);
+    assert_eq!(report.entries[0].status, FixStatus::SkippedCollision);
+    assert!(src.exists(), "source file should remain untouched");
+    assert!(
+        dangling.symlink_metadata()?.file_type().is_symlink(),
+        "dangling symlink must not be overwritten"
+    );
     Ok(())
 }

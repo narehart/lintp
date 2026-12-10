@@ -363,7 +363,20 @@ pub fn run_lint_with_options(
     let recurse_dirs = options.recurse_dirs;
 
     for target in targets {
-        let is_dir = std::fs::metadata(target).is_ok_and(|meta| meta.is_dir());
+        let meta = match std::fs::metadata(target) {
+            Ok(meta) => meta,
+            Err(e) => {
+                results.push(LintResult::Failure {
+                    path: target.clone(),
+                    rule: "io".to_string(),
+                    scope: None,
+                    suggestion: None,
+                    message: format!("Could not read: {e}"),
+                });
+                continue;
+            }
+        };
+        let is_dir = meta.is_dir();
         if !recurse_dirs || !is_dir {
             let name = path_file_name(target)?;
             let rel_path = compute_rel_path(root, target);
@@ -1051,7 +1064,7 @@ pub fn apply_fixes(results: &[LintResult], dry_run: bool) -> FixReport {
             || if case_only {
                 exact_name_exists_in_parent(&to)
             } else {
-                to.exists()
+                to.symlink_metadata().is_ok()
             };
 
         if collides {
@@ -1136,7 +1149,7 @@ fn rename_path(from: &Path, to: &Path, case_only: bool, seq: usize) -> std::io::
     let mut attempt = seq;
     let tmp = loop {
         let candidate = parent.join(format!(".lintp-fix-tmp-{pid}-{attempt}"));
-        if !candidate.exists() {
+        if candidate.symlink_metadata().is_err() {
             break candidate;
         }
         attempt += 1;

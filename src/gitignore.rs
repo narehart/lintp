@@ -174,7 +174,16 @@ fn find_git_info_exclude(root: &Path) -> Option<PathBuf> {
         } else {
             root.join(gitdir)
         };
-        let exclude = resolved.join("info").join("exclude");
+        // Linked worktrees point `gitdir:` at `.git/worktrees/<name>`, whose
+        // `commondir` file points back to the shared `.git` directory holding
+        // `info/exclude`. Submodules have no `commondir` and keep `info/exclude`
+        // directly under `resolved`.
+        let common = std::fs::read_to_string(resolved.join("commondir"))
+            .ok()
+            .map(|dir| dir.trim().to_string())
+            .filter(|dir| !dir.is_empty())
+            .map_or_else(|| resolved.clone(), |dir| resolved.join(dir));
+        let exclude = common.join("info").join("exclude");
         return exclude.is_file().then_some(exclude);
     }
     None
