@@ -1076,7 +1076,14 @@ fn candidate_satisfies_config(
         return false;
     }
     let rule_expr = caches.get_rule_expr(&entry.rule);
-    let candidate_path = replace_file_name(path, suggested_name);
+    // For directories, evaluate filesystem functions (`exists`, `children`)
+    // against the existing on-disk directory while binding name/path variables
+    // to the suggested name.
+    let candidate_path = if is_dir {
+        path.to_path_buf()
+    } else {
+        replace_file_name(path, suggested_name)
+    };
     let candidate_eval = replace_file_name(eval_path, suggested_name);
     let extracted = ExtractedVars::from_path(&candidate_eval);
     let context = build_eval_context(

@@ -490,6 +490,21 @@ fn test_suggest_case_rename_covers_all_builtin_conventions() {
         None
     );
     assert_eq!(suggest_case_rename("v1.0", "", true, "kebab-case"), None);
+    // Dotted directories pass `file_stem()` and `extension()` separately.
+    assert_eq!(
+        suggest_case_rename("MyApp", "Tests", true, "kebab-case"),
+        None
+    );
+    // Non-ASCII and lossy punctuation must not silently drop characters.
+    assert_eq!(
+        suggest_case_rename("CaféMenu", "ts", false, "kebab-case"),
+        None
+    );
+    assert_eq!(suggest_case_rename("c++", "ts", false, "kebab-case"), None);
+    assert_eq!(
+        suggest_case_rename("My File Name", "ts", false, "kebab-case"),
+        Some("my-file-name.ts".to_string())
+    );
     assert_eq!(
         suggest_case_rename("BadName", "ts", false, "custom-matcher"),
         None

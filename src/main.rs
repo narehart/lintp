@@ -547,6 +547,7 @@ fn resolve_git_targets(root: &Path, staged: bool, diff_ref: Option<&str>) -> Res
         .map(|abs| {
             cwd.as_deref()
                 .and_then(|c| abs.strip_prefix(c).ok().map(Path::to_path_buf))
+                .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(abs)
         })
         .collect();
@@ -728,7 +729,7 @@ fn run_list_matchers(
     let loaded_config = if let Some(path) = explicit_config {
         Some(config::load_config(&path)?)
     } else if let Ok((path, _)) = resolve_config_path(None, first_target) {
-        config::load_config(&path).ok()
+        Some(config::load_config(&path)?)
     } else {
         None
     };

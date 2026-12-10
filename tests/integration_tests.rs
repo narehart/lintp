@@ -1130,5 +1130,33 @@ fn test_fix_list_matchers_multi_explain_smart_init_and_staged_dirs() -> Result<(
         "expected NUL-safe git parsing for Unicode/spaced filename, got: {unicode_out}"
     );
 
+    // 10. Running `--staged` from inside `src/` checks `src` without an `io` empty-path error.
+    let staged_from_subdir = Command::new(&binary_path)
+        .current_dir(root.join("src"))
+        .arg("--staged")
+        .output()?;
+    let subdir_out = String::from_utf8_lossy(&staged_from_subdir.stdout);
+    assert!(
+        !subdir_out.contains("(io)"),
+        "running --staged from a subdirectory must not fail with io error: {subdir_out}"
+    );
+
+    // 11. `--list-matchers` fails (exit 2) when an auto-discovered `lintp.yml` is invalid.
+    let broken_dir = tempfile::tempdir()?;
+    std::fs::write(
+        broken_dir.path().join("lintp.yml"),
+        "lintp:\n  config:\n    .ts: \"unknown-matcher\"\n",
+    )?;
+    let broken_list = Command::new(&binary_path)
+        .current_dir(broken_dir.path())
+        .arg("--list-matchers")
+        .output()?;
+    assert_eq!(
+        broken_list.status.code(),
+        Some(2),
+        "expected exit 2 on invalid auto-discovered lintp.yml, stderr: {}",
+        String::from_utf8_lossy(&broken_list.stderr)
+    );
+
     Ok(())
 }

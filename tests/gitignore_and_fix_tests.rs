@@ -522,5 +522,69 @@ lintp:
     assert!(oroot.join("BadFile.ts").exists());
     assert!(oroot.join("app-widget.ts").exists());
 
+    // 4. Dotted directory (`MyApp.Tests/`) and non-ASCII filename (`CaféMenu.ts`)
+    //    must not drop `.Tests` or `é`.
+    let lossy_dir = tempdir()?;
+    let lroot = lossy_dir.path();
+    fs::create_dir_all(lroot.join("MyApp.Tests"))?;
+    fs::write(lroot.join("CaféMenu.ts"), "")?;
+    let lossy_cfg = load_yaml(
+        lroot,
+        r#"
+lintp:
+  config:
+    .ts: "kebab-case"
+    .dir: "kebab-case"
+  ignore:
+    - lintp.yml
+"#,
+    )?;
+    let lossy_results = run_lint_paths(lroot, &[lroot.to_path_buf()], &lossy_cfg, false)?;
+    let lossy_fix = apply_fixes(&lossy_results, false);
+    assert!(
+        lossy_fix.entries.is_empty(),
+        "dotted dirs and non-ASCII names must not be renamed: {:?}",
+        lossy_fix.entries
+    );
+    assert_eq!(lossy_fix.unfixable.len(), 2);
+    assert!(lroot.join("MyApp.Tests").is_dir());
+    assert!(lroot.join("CaféMenu.ts").is_file());
+
+    // 5. Directory rules with filesystem checks (`exists()`):
+    //    - `kebab-case && !exists("*.tmp")` must NOT fix `BadTmpDir/` containing `a.tmp`.
+    //    - `kebab-case && exists("index.ts")` MUST fix `BadGoodDir/` containing `index.ts`.
+    let fs_dir = tempdir()?;
+    let froot = fs_dir.path();
+    fs::create_dir_all(froot.join("tmp-check/BadTmpDir"))?;
+    fs::write(froot.join("tmp-check/BadTmpDir/a.tmp"), "")?;
+    fs::create_dir_all(froot.join("idx-check/BadGoodDir"))?;
+    fs::write(froot.join("idx-check/BadGoodDir/index.ts"), "")?;
+    let fs_cfg = load_yaml(
+        froot,
+        r#"
+lintp:
+  config:
+    "tmp-check/*":
+      .dir: 'kebab-case && !exists("*.tmp")'
+    "idx-check/*":
+      .dir: 'kebab-case && exists("index.ts")'
+  ignore:
+    - lintp.yml
+"#,
+    )?;
+    let fs_results = run_lint_paths(froot, &[froot.to_path_buf()], &fs_cfg, false)?;
+    let fs_fix = apply_fixes(&fs_results, false);
+    assert_eq!(fs_fix.entries.len(), 1);
+    assert_eq!(fs_fix.entries[0].status, FixStatus::Renamed);
+    assert_eq!(fs_fix.unfixable.len(), 1);
+    assert!(
+        froot.join("tmp-check/BadTmpDir").is_dir(),
+        "BadTmpDir containing a.tmp must not be renamed"
+    );
+    assert!(
+        froot.join("idx-check/bad-good-dir/index.ts").is_file(),
+        "BadGoodDir containing index.ts should be renamed to bad-good-dir"
+    );
+
     Ok(())
 }
