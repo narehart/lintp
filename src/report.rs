@@ -210,22 +210,25 @@ pub fn write_report<W: Write>(
             serde_json::to_writer_pretty(&mut *out, &report)?;
             writeln!(out)?;
         }
-        Format::Github => {
-            for result in results {
-                if let LintResult::Failure {
-                    path,
-                    rule,
-                    message,
-                    ..
-                } = result
-                {
-                    write_github_error(out, path, rule, message)?;
-                }
-            }
-        }
+        Format::Github => write_github_failures(out, results)?,
     }
 
     Ok(failed == 0)
+}
+
+fn write_github_failures<W: Write>(out: &mut W, results: &[LintResult]) -> Result<()> {
+    for result in results {
+        if let LintResult::Failure {
+            path,
+            rule,
+            message,
+            ..
+        } = result
+        {
+            write_github_error(out, path, rule, message)?;
+        }
+    }
+    Ok(())
 }
 
 fn format_duration(d: Duration) -> String {
@@ -525,16 +528,52 @@ struct JsonFixReport<'a> {
     unfixable: Vec<JsonResult<'a>>,
 }
 
+impl JsonFixSummary {
+    fn from_report(report: &FixReport) -> Self {
+        let mut summary = Self {
+            renamed: 0,
+            skipped: 0,
+            errors: 0,
+            unfixable: report.unfixable.len(),
+        };
+        for entry in &report.entries {
+            match entry.status {
+                FixStatus::Renamed => summary.renamed += 1,
+                FixStatus::SkippedCollision => summary.skipped += 1,
+                FixStatus::Error(_) => summary.errors += 1,
+            }
+        }
+        summary
+    }
+
+    fn remaining(&self, dry_run: bool) -> usize {
+        self.skipped + self.errors + self.unfixable + usize::from(dry_run) * self.renamed
+    }
+}
+
+impl<'a> JsonFixEntry<'a> {
+    fn new(entry: &'a lintp::lint::FixEntry, dry_run: bool) -> Self {
+        let (status, error) = match &entry.status {
+            FixStatus::Renamed if dry_run => ("planned", None),
+            FixStatus::Renamed => ("renamed", None),
+            FixStatus::SkippedCollision => ("skipped_collision", None),
+            FixStatus::Error(msg) => ("error", Some(msg.as_str())),
+        };
+        Self {
+            from: slashed_path(&entry.from),
+            to: slashed_path(&entry.to),
+            rule: &entry.rule,
+            status,
+            error,
+        }
+    }
+}
+
 /// Render the result of `--fix` (or `--fix --dry-run`) and return whether the
 /// workspace has zero remaining violations.
 pub fn write_fix_report<W: Write>(out: &mut W, report: &FixReport, format: Format) -> Result<bool> {
-    let summary = summarize_fixes(report);
-    let remaining = if report.dry_run {
-        summary.renamed + summary.skipped + summary.errors + summary.unfixable
-    } else {
-        summary.skipped + summary.errors + summary.unfixable
-    };
-
+    let summary = JsonFixSummary::from_report(report);
+    let remaining = summary.remaining(report.dry_run);
     match format {
         Format::Json => {
             let doc = JsonFixReport {
@@ -543,22 +582,7 @@ pub fn write_fix_report<W: Write>(out: &mut W, report: &FixReport, format: Forma
                 fixes: report
                     .entries
                     .iter()
-                    .map(|e| {
-                        let (status, error) = match &e.status {
-                            FixStatus::Renamed => {
-                                (if report.dry_run { "planned" } else { "renamed" }, None)
-                            }
-                            FixStatus::SkippedCollision => ("skipped_collision", None),
-                            FixStatus::Error(msg) => ("error", Some(msg.as_str())),
-                        };
-                        JsonFixEntry {
-                            from: slashed_path(&e.from),
-                            to: slashed_path(&e.to),
-                            rule: &e.rule,
-                            status,
-                            error,
-                        }
-                    })
+                    .map(|e| JsonFixEntry::new(e, report.dry_run))
                     .collect(),
                 unfixable: report.unfixable.iter().map(JsonResult::from).collect(),
             };
@@ -569,23 +593,6 @@ pub fn write_fix_report<W: Write>(out: &mut W, report: &FixReport, format: Forma
         Format::Human => write_fix_human(out, report, &summary, remaining)?,
     }
     Ok(remaining == 0)
-}
-
-fn summarize_fixes(report: &FixReport) -> JsonFixSummary {
-    let mut summary = JsonFixSummary {
-        renamed: 0,
-        skipped: 0,
-        errors: 0,
-        unfixable: report.unfixable.len(),
-    };
-    for entry in &report.entries {
-        match entry.status {
-            FixStatus::Renamed => summary.renamed += 1,
-            FixStatus::SkippedCollision => summary.skipped += 1,
-            FixStatus::Error(_) => summary.errors += 1,
-        }
-    }
-    summary
 }
 
 fn write_fix_github<W: Write>(out: &mut W, report: &FixReport) -> Result<()> {
@@ -605,18 +612,7 @@ fn write_fix_github<W: Write>(out: &mut W, report: &FixReport) -> Result<()> {
             write_github_error(out, &entry.from, &entry.rule, &body)?;
         }
     }
-    for item in &report.unfixable {
-        if let LintResult::Failure {
-            path,
-            rule,
-            message,
-            ..
-        } = item
-        {
-            write_github_error(out, path, rule, message)?;
-        }
-    }
-    Ok(())
+    write_github_failures(out, &report.unfixable)
 }
 
 fn write_fix_human<W: Write>(
