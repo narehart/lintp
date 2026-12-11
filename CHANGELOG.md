@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.13.2 (2026-12-11)
+
+## What's Changed
+* chore(deps-dev): bump cz-conventional-changelog from 4.0.0 to 5.0.0 by @dependabot[bot] in https://github.com/narehart/lintp/pull/148
+
+
+**Full Changelog**: https://github.com/narehart/lintp/compare/v0.13.1...v0.13.2
+
 ## 0.13.1 (2026-12-11)
 
 ## What's Changed
