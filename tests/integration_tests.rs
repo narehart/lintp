@@ -1073,6 +1073,29 @@ fn test_fix_list_matchers_multi_explain_smart_init_and_staged_dirs() -> Result<(
     );
     assert!(dry_quiet_clean.stdout.is_empty());
 
+    // `--fix --dry-run --quiet` with ONLY a fixable file must exit 1 and leave it unrenamed.
+    let dry_quiet_dir = tempfile::tempdir()?;
+    std::fs::write(
+        dry_quiet_dir.path().join("lintp.yml"),
+        "lintp:\n  config:\n    .ts: \"kebab-case\"\n  ignore:\n    - lintp.yml\n",
+    )?;
+    std::fs::write(dry_quiet_dir.path().join("BadFile.ts"), "")?;
+    let dry_quiet_dirty = Command::new(&binary_path)
+        .current_dir(dry_quiet_dir.path())
+        .args(["--fix", "--dry-run", "--quiet"])
+        .output()?;
+    assert_eq!(
+        dry_quiet_dirty.status.code(),
+        Some(1),
+        "expected --fix --dry-run --quiet with pending renames to exit 1"
+    );
+    assert!(dry_quiet_dirty.stdout.is_empty());
+    assert!(
+        dry_quiet_dir.path().join("BadFile.ts").is_file(),
+        "dry run must not rename BadFile.ts"
+    );
+    assert!(!dry_quiet_dir.path().join("bad-file.ts").exists());
+
     // 9. `--staged` checks ancestor `.dir` rules AND handles spaces + Unicode (`-z`).
     assert!(Command::new("git")
         .current_dir(root)
@@ -1258,6 +1281,56 @@ fn test_fix_list_matchers_multi_explain_smart_init_and_staged_dirs() -> Result<(
         assert!(
             sroot.join("good-name.ts").is_file(),
             "symlink target must remain untouched"
+        );
+
+        // Good symlink pointing to a badly-named unchanged target must pass `--staged`
+        // and `--staged --fix` must NOT rename the target (which would leave the link dangling).
+        let _ = Command::new("git")
+            .current_dir(sroot)
+            .args(["reset", "--hard"])
+            .output()?;
+        std::fs::remove_file(sroot.join("bad-link.ts"))?;
+        std::fs::write(sroot.join("BadTarget.ts"), "unchanged target")?;
+        symlink("BadTarget.ts", sroot.join("good-link.ts"))?;
+        let _ = Command::new("git")
+            .current_dir(sroot)
+            .args(["add", "good-link.ts"])
+            .output()?;
+        let good_link_fix = Command::new(&binary_path)
+            .current_dir(sroot)
+            .args(["--staged", "--fix"])
+            .output()?;
+        assert!(
+            good_link_fix.status.success(),
+            "expected good-link.ts -> BadTarget.ts to pass --staged --fix, stdout: {}",
+            String::from_utf8_lossy(&good_link_fix.stdout)
+        );
+        assert!(
+            sroot.join("BadTarget.ts").is_file(),
+            "unchanged BadTarget.ts must not be renamed"
+        );
+        assert!(
+            sroot.join("good-link.ts").exists(),
+            "good-link.ts must not become dangling"
+        );
+
+        // Staged symlink pointing outside the repo root must still be checked (not skipped).
+        let outside = tempfile::tempdir()?;
+        let outside_file = outside.path().join("outside-file.ts");
+        std::fs::write(&outside_file, "outside")?;
+        symlink(&outside_file, sroot.join("BadOutsideLink.ts"))?;
+        let _ = Command::new("git")
+            .current_dir(sroot)
+            .args(["add", "BadOutsideLink.ts"])
+            .output()?;
+        let out_staged = Command::new(&binary_path)
+            .current_dir(sroot)
+            .arg("--staged")
+            .output()?;
+        assert_eq!(out_staged.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&out_staged.stdout).contains("BadOutsideLink.ts"),
+            "staged symlink pointing outside root must still be linted"
         );
     }
 

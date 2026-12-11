@@ -630,7 +630,9 @@ fn path_is_within(root: &Path, candidate: &Path) -> bool {
     if candidate.strip_prefix(root).is_ok() {
         return true;
     }
-    if let (Ok(abs_root), Ok(abs_cand)) = (root.canonicalize(), candidate.canonicalize()) {
+    if let (Ok(abs_root), Ok(abs_cand)) =
+        (root.canonicalize(), canonicalize_preserving_leaf(candidate))
+    {
         return abs_cand.strip_prefix(&abs_root).is_ok();
     }
     false
@@ -645,9 +647,9 @@ fn canonicalize_preserving_leaf(path: &Path) -> std::io::Result<PathBuf> {
         } else {
             parent
         };
-        if let Ok(abs_parent) = parent_dir.canonicalize() {
-            return Ok(abs_parent.join(name));
-        }
+        return parent_dir
+            .canonicalize()
+            .map(|abs_parent| abs_parent.join(name));
     }
     path.canonicalize()
 }

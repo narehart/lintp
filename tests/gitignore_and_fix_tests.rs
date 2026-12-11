@@ -174,17 +174,21 @@ fn test_gitignore_deeper_negation_crlf_and_trailing_spaces() -> Result<()> {
     let temp = tempdir()?;
     let root = temp.path();
 
-    // Root `.gitignore` ignores all `*.gen.ts`, plus CRLF trailing-space and escaped-space rules.
+    // Root `.gitignore` ignores `*.gen.ts`, middle-slash anchored `docs/Gen.ts`,
+    // plus CRLF trailing-space and escaped-space rules.
     fs::write(
         root.join(".gitignore"),
-        "*.gen.ts\r\nTrail.ts   \r\nSpace\\ \r\n",
+        "*.gen.ts\r\ndocs/Gen.ts\r\nTrail.ts   \r\nSpace\\ \r\n",
     )?;
-    fs::create_dir_all(root.join("pkg"))?;
+    fs::create_dir_all(root.join("pkg/docs"))?;
+    fs::create_dir_all(root.join("docs"))?;
     // Deeper `pkg/.gitignore` overrides the root `*.gen.ts` rule for `Keep.gen.ts`.
     fs::write(root.join("pkg/.gitignore"), "!Keep.gen.ts\n")?;
 
     fs::write(root.join("pkg/Keep.gen.ts"), "")?;
     fs::write(root.join("pkg/Other.gen.ts"), "")?;
+    fs::write(root.join("docs/Gen.ts"), "")?;
+    fs::write(root.join("pkg/docs/Gen.ts"), "")?;
     fs::write(root.join("Trail.ts"), "")?;
 
     let config = load_yaml(
@@ -226,6 +230,14 @@ lintp:
     assert!(
         !failed.contains(&"Trail.ts".to_string()),
         "Trail.ts must be ignored despite trailing spaces and CRLF: {failed:?}"
+    );
+    assert!(
+        !failed.contains(&"docs/Gen.ts".to_string()),
+        "middle-slash pattern docs/Gen.ts must ignore docs/Gen.ts: {failed:?}"
+    );
+    assert!(
+        failed.contains(&"pkg/docs/Gen.ts".to_string()),
+        "middle-slash pattern docs/Gen.ts must remain anchored and not ignore pkg/docs/Gen.ts: {failed:?}"
     );
 
     // Escaped trailing space `Space\ ` ignores `Space ` but not `Space`
