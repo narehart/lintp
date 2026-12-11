@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.13.0 (2026-12-11)
+
+## What's Changed
+* feat: add --fix, real gitignore, smart --init, --list-matchers, and git-diff dir checks by @narehart in https://github.com/narehart/lintp/pull/155
+
+
+**Full Changelog**: https://github.com/narehart/lintp/compare/v0.12.1...v0.13.0
+
 ## 0.12.1 (2026-12-08)
 
 ## What's Changed
