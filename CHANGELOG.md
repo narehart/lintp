@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.13.1 (2026-12-11)
+
+## What's Changed
+* docs: refresh demo gif by @lintp-release-bot[bot] in https://github.com/narehart/lintp/pull/157
+* ci: bump taiki-e/install-action from 2.90.12 to 2.90.13 by @dependabot[bot] in https://github.com/narehart/lintp/pull/145
+* ci: bump actions/create-github-app-token from 3.2.0 to 3.4.0 by @dependabot[bot] in https://github.com/narehart/lintp/pull/146
+* chore(deps-dev): bump commitizen from 5.0.1 to 5.0.2 in the npm-minor-and-patch group by @dependabot[bot] in https://github.com/narehart/lintp/pull/147
+
+
+**Full Changelog**: https://github.com/narehart/lintp/compare/v0.13.0...v0.13.1
+
 ## 0.13.0 (2026-12-11)
 
 ## What's Changed
