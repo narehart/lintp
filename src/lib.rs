@@ -35,6 +35,7 @@ pub mod config;
 /// The rule expression language.
 pub mod dsl;
 mod error;
+mod gitignore;
 /// Walking a directory and checking each path against its rule.
 pub mod lint;
 /// Small path helpers shared across the crate.

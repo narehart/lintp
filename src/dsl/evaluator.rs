@@ -53,9 +53,19 @@ pub fn builtin_matcher_names<'a>() -> impl Iterator<Item = &'a str> {
     BUILTIN_MATCHER_DEFS.iter().map(|(name, _)| *name)
 }
 
+/// Built-in `(name, regex_pattern)` definitions, used by `--list-matchers`
+/// and `--init` convention detection.
+pub fn builtin_matcher_defs() -> &'static [(&'static str, &'static str)] {
+    BUILTIN_MATCHER_DEFS
+}
+
 /// Suggest a conforming filename when `basename` fails one of the built-in
 /// naming-convention matchers (`kebab-case`, `snake-case`, `camelCase`,
 /// `PascalCase`, `SCREAMING_SNAKE_CASE`, etc.). Returns `None` for dotfiles,
+/// names starting or ending with `_` (such as Python `__init__.py` /
+/// `__main__.py` or Sass partials), dotted names (such as `index.d.ts`,
+/// `user.test.ts`, `vite.config.ts`, or `MyApp.Tests/`), non-ASCII or
+/// punctuation-bearing names that would lose characters during splitting,
 /// non-case matchers, or inputs that cannot be converted into a valid name.
 #[must_use]
 pub fn suggest_case_rename(
@@ -64,7 +74,14 @@ pub fn suggest_case_rename(
     is_dir: bool,
     matcher_name: &str,
 ) -> Option<String> {
-    if basename.is_empty() || basename.starts_with('.') {
+    if basename.is_empty()
+        || basename.starts_with('_')
+        || basename.ends_with('_')
+        || (is_dir && !ext.is_empty())
+        || !basename
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' '))
+    {
         return None;
     }
 

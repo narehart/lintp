@@ -1,0 +1,13 @@
+- id: lintp
+  name: lintp
+  description: Validate file naming conventions against lintp.yml
+  entry: lintp
+  language: rust
+  pass_filenames: true
+
+- id: lintp-staged
+  name: lintp (staged files and ancestor directories)
+  description: Validate staged files and their ancestor directories against lintp.yml
+  entry: lintp --staged
+  language: rust
+  pass_filenames: false

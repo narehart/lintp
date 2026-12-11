@@ -52,7 +52,7 @@
         },
         "respect-gitignore": {
           "type": "boolean",
-          "description": "When true, also exclude paths matched by the project root's .gitignore file.",
+          "description": "When true, also exclude paths matched by .gitignore files (including nested .gitignore, !negation, trailing / directory rules, and .git/info/exclude).",
           "default": false
         }
       }

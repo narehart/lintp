@@ -32,6 +32,7 @@ exclude = [
     ".prettierignore",
     ".prettierrc",
     ".release-please-manifest.json",
+    ".pre-commit-hooks.yaml",
     ".tool-versions",
     "release-please-config.json",
     "tsconfig.json",

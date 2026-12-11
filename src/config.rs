@@ -34,7 +34,8 @@ pub struct LintPConfig {
     #[serde(default)]
     pub ignore: Vec<String>,
 
-    /// When true, also exclude paths matched by `.gitignore` in the project root.
+    /// When true, also exclude paths matched by `.gitignore` files (including
+    /// nested `.gitignore`, `!` negation, and `.git/info/exclude`).
     #[serde(rename = "respect-gitignore", default)]
     pub respect_gitignore: bool,
 }

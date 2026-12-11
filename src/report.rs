@@ -6,7 +6,7 @@
 
 use anyhow::Result;
 use colored::Colorize;
-use lintp::lint::{LintResult, PathExplanation};
+use lintp::lint::{FixReport, FixStatus, LintResult, PathExplanation};
 use lintp::util::forward_slashes;
 use serde::Serialize;
 use std::io::Write;
@@ -58,27 +58,37 @@ enum JsonResult<'a> {
     Failure {
         path: String,
         rule: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scope: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        suggestion: Option<&'a str>,
         message: &'a str,
     },
+}
+
+fn slashed_path(path: &std::path::Path) -> String {
+    forward_slashes(&path.display().to_string())
 }
 
 impl<'a> From<&'a LintResult> for JsonResult<'a> {
     fn from(result: &'a LintResult) -> Self {
         // Paths are forward-slashed so a consumer parsing this on Windows
         // sees the separators the DSL and the docs use.
-        let slashed = |path: &std::path::Path| forward_slashes(&path.display().to_string());
-
         match result {
             LintResult::Success(path) => Self::Success {
-                path: slashed(path),
+                path: slashed_path(path),
             },
             LintResult::Failure {
                 path,
                 rule,
+                scope,
+                suggestion,
                 message,
             } => Self::Failure {
-                path: slashed(path),
+                path: slashed_path(path),
                 rule,
+                scope: scope.as_deref(),
+                suggestion: suggestion.as_deref(),
                 message,
             },
         }
@@ -132,6 +142,7 @@ pub fn write_report<W: Write>(
                         path,
                         rule,
                         message,
+                        ..
                     } => {
                         if opts.max_errors.is_some_and(|limit| shown_failures >= limit) {
                             continue;
@@ -199,21 +210,25 @@ pub fn write_report<W: Write>(
             serde_json::to_writer_pretty(&mut *out, &report)?;
             writeln!(out)?;
         }
-        Format::Github => {
-            for result in results {
-                if let LintResult::Failure {
-                    path,
-                    rule,
-                    message,
-                } = result
-                {
-                    write_github_error(out, path, rule, message)?;
-                }
-            }
-        }
+        Format::Github => write_github_failures(out, results)?,
     }
 
     Ok(failed == 0)
+}
+
+fn write_github_failures<W: Write>(out: &mut W, results: &[LintResult]) -> Result<()> {
+    for result in results {
+        if let LintResult::Failure {
+            path,
+            rule,
+            message,
+            ..
+        } = result
+        {
+            write_github_error(out, path, rule, message)?;
+        }
+    }
+    Ok(())
 }
 
 fn format_duration(d: Duration) -> String {
@@ -286,6 +301,72 @@ struct JsonExplanation<'a> {
     result: Option<JsonResult<'a>>,
 }
 
+fn build_json_explanation(explanation: &PathExplanation) -> JsonExplanation<'_> {
+    let variables = explanation
+        .variables
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+    let matchers = explanation
+        .matcher_traces
+        .iter()
+        .map(|m| JsonMatcherTrace {
+            name: &m.name,
+            expr: &m.expr,
+            matched: m.matched,
+        })
+        .collect();
+    JsonExplanation {
+        path: slashed_path(&explanation.path),
+        exists: explanation.exists,
+        is_dir: explanation.is_dir,
+        ignored_by: explanation.ignored_by.as_deref(),
+        matched_scope: explanation.matched_scope.as_deref(),
+        rule_key: explanation.rule_key.as_deref(),
+        rule: explanation.rule_expr.as_deref(),
+        variables,
+        matchers,
+        suggestion: explanation.suggestion.as_deref(),
+        result: explanation.result.as_ref().map(JsonResult::from),
+    }
+}
+
+/// Render one or more [`PathExplanation`]s for `lintp --explain <PATH>...` and
+/// return whether every explained path passed (or was ignored).
+///
+/// A single path renders identically to [`write_explanation`] (a single JSON
+/// object in `--format json`); multiple paths render as a JSON array in JSON
+/// mode or separated blocks in human mode.
+pub fn write_explanations<W: Write>(
+    out: &mut W,
+    explanations: &[PathExplanation],
+    format: Format,
+) -> Result<bool> {
+    if explanations.len() == 1 {
+        return write_explanation(out, &explanations[0], format);
+    }
+
+    let all_passed = explanations
+        .iter()
+        .all(|e| !matches!(e.result, Some(LintResult::Failure { .. })));
+
+    if format == Format::Json {
+        let docs: Vec<JsonExplanation<'_>> =
+            explanations.iter().map(build_json_explanation).collect();
+        serde_json::to_writer_pretty(&mut *out, &docs)?;
+        writeln!(out)?;
+        return Ok(all_passed);
+    }
+
+    for (idx, explanation) in explanations.iter().enumerate() {
+        if idx > 0 && format == Format::Human {
+            writeln!(out)?;
+        }
+        write_explanation(out, explanation, format)?;
+    }
+    Ok(all_passed)
+}
+
 /// Render a [`PathExplanation`] for `lintp --explain <PATH>` and return whether
 /// the path passed (or was ignored).
 ///
@@ -300,31 +381,7 @@ pub fn write_explanation<W: Write>(
     let passed = !matches!(explanation.result, Some(LintResult::Failure { .. }));
 
     if format == Format::Json {
-        let doc = JsonExplanation {
-            path: forward_slashes(&explanation.path.display().to_string()),
-            exists: explanation.exists,
-            is_dir: explanation.is_dir,
-            ignored_by: explanation.ignored_by.as_deref(),
-            matched_scope: explanation.matched_scope.as_deref(),
-            rule_key: explanation.rule_key.as_deref(),
-            rule: explanation.rule_expr.as_deref(),
-            variables: explanation
-                .variables
-                .iter()
-                .map(|(k, v)| (*k, v.as_str()))
-                .collect(),
-            matchers: explanation
-                .matcher_traces
-                .iter()
-                .map(|m| JsonMatcherTrace {
-                    name: &m.name,
-                    expr: &m.expr,
-                    matched: m.matched,
-                })
-                .collect(),
-            suggestion: explanation.suggestion.as_deref(),
-            result: explanation.result.as_ref().map(JsonResult::from),
-        };
+        let doc = build_json_explanation(explanation);
         serde_json::to_writer_pretty(&mut *out, &doc)?;
         writeln!(out)?;
         return Ok(passed);
@@ -335,6 +392,7 @@ pub fn write_explanation<W: Write>(
             path,
             rule,
             message,
+            ..
         }) = &explanation.result
         {
             write_github_error(out, path, rule, message)?;
@@ -444,6 +502,320 @@ pub fn write_explanation<W: Write>(
     Ok(passed)
 }
 
+#[derive(Serialize)]
+struct JsonFixSummary {
+    renamed: usize,
+    skipped: usize,
+    errors: usize,
+    unfixable: usize,
+}
+
+#[derive(Serialize)]
+struct JsonFixEntry<'a> {
+    from: String,
+    to: String,
+    rule: &'a str,
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct JsonFixReport<'a> {
+    dry_run: bool,
+    summary: JsonFixSummary,
+    fixes: Vec<JsonFixEntry<'a>>,
+    unfixable: Vec<JsonResult<'a>>,
+}
+
+impl JsonFixSummary {
+    fn from_report(report: &FixReport) -> Self {
+        let mut summary = Self {
+            renamed: 0,
+            skipped: 0,
+            errors: 0,
+            unfixable: report.unfixable.len(),
+        };
+        for entry in &report.entries {
+            match entry.status {
+                FixStatus::Renamed => summary.renamed += 1,
+                FixStatus::SkippedCollision => summary.skipped += 1,
+                FixStatus::Error(_) => summary.errors += 1,
+            }
+        }
+        summary
+    }
+
+    fn remaining(&self, dry_run: bool) -> usize {
+        self.skipped + self.errors + self.unfixable + usize::from(dry_run) * self.renamed
+    }
+}
+
+impl<'a> JsonFixEntry<'a> {
+    fn new(entry: &'a lintp::lint::FixEntry, dry_run: bool) -> Self {
+        let (status, error) = match &entry.status {
+            FixStatus::Renamed if dry_run => ("planned", None),
+            FixStatus::Renamed => ("renamed", None),
+            FixStatus::SkippedCollision => ("skipped_collision", None),
+            FixStatus::Error(msg) => ("error", Some(msg.as_str())),
+        };
+        Self {
+            from: slashed_path(&entry.from),
+            to: slashed_path(&entry.to),
+            rule: &entry.rule,
+            status,
+            error,
+        }
+    }
+}
+
+/// Render the result of `--fix` (or `--fix --dry-run`) and return whether the
+/// workspace has zero remaining violations.
+pub fn write_fix_report<W: Write>(out: &mut W, report: &FixReport, format: Format) -> Result<bool> {
+    let summary = JsonFixSummary::from_report(report);
+    let remaining = summary.remaining(report.dry_run);
+    match format {
+        Format::Json => {
+            let doc = JsonFixReport {
+                dry_run: report.dry_run,
+                summary,
+                fixes: report
+                    .entries
+                    .iter()
+                    .map(|e| JsonFixEntry::new(e, report.dry_run))
+                    .collect(),
+                unfixable: report.unfixable.iter().map(JsonResult::from).collect(),
+            };
+            serde_json::to_writer_pretty(&mut *out, &doc)?;
+            writeln!(out)?;
+        }
+        Format::Github => write_fix_github(out, report)?,
+        Format::Human => write_fix_human(out, report, &summary, remaining)?,
+    }
+    Ok(remaining == 0)
+}
+
+fn write_fix_github<W: Write>(out: &mut W, report: &FixReport) -> Result<()> {
+    for entry in &report.entries {
+        let msg = match &entry.status {
+            FixStatus::Renamed if report.dry_run => {
+                Some(format!("would rename to {}", display_path(&entry.to)))
+            }
+            FixStatus::Renamed => None,
+            FixStatus::SkippedCollision => Some(format!(
+                "cannot rename to {} (target already exists)",
+                display_path(&entry.to)
+            )),
+            FixStatus::Error(err) => Some(format!("rename failed: {err}")),
+        };
+        if let Some(body) = msg {
+            write_github_error(out, &entry.from, &entry.rule, &body)?;
+        }
+    }
+    write_github_failures(out, &report.unfixable)
+}
+
+fn write_fix_human<W: Write>(
+    out: &mut W,
+    report: &FixReport,
+    summary: &JsonFixSummary,
+    remaining: usize,
+) -> Result<()> {
+    for entry in &report.entries {
+        let from = display_path(&entry.from);
+        let to = display_path(&entry.to);
+        let rule = format!("({})", entry.rule).dimmed();
+        match &entry.status {
+            FixStatus::Renamed if report.dry_run => {
+                writeln!(
+                    out,
+                    "{} {} -> {} {rule}",
+                    "~".yellow(),
+                    from.cyan(),
+                    to.green()
+                )?;
+            }
+            FixStatus::Renamed => {
+                writeln!(
+                    out,
+                    "{} {} -> {} {rule}",
+                    "✓".green(),
+                    from.cyan(),
+                    to.green()
+                )?;
+            }
+            FixStatus::SkippedCollision => {
+                writeln!(
+                    out,
+                    "{} {} -> {} {rule}  {}",
+                    "⚠".yellow(),
+                    from.cyan(),
+                    to,
+                    "skipped: target already exists".yellow()
+                )?;
+            }
+            FixStatus::Error(err) => {
+                writeln!(
+                    out,
+                    "{} {} -> {} {rule}  error: {err}",
+                    "✗".red(),
+                    from.cyan(),
+                    to
+                )?;
+            }
+        }
+    }
+    for item in &report.unfixable {
+        if let LintResult::Failure {
+            path,
+            rule,
+            message,
+            ..
+        } = item
+        {
+            writeln!(
+                out,
+                "{} {} {}  {}",
+                "✗".red(),
+                display_path(path).cyan(),
+                format!("({rule})").dimmed(),
+                format_failure_message(message),
+            )?;
+        }
+    }
+    if !report.entries.is_empty() || !report.unfixable.is_empty() {
+        writeln!(out)?;
+    }
+
+    let renamed = summary.renamed;
+    if report.entries.is_empty() && summary.unfixable == 0 {
+        writeln!(out, "{}", "✓ Nothing to fix".green())?;
+    } else if report.dry_run {
+        let extra = summary.skipped + summary.errors + summary.unfixable;
+        let suffix = if extra > 0 {
+            format!(", {extra} unfixable/skipped")
+        } else {
+            String::new()
+        };
+        writeln!(
+            out,
+            "{}",
+            format!(
+                "~ {renamed} rename{} planned (dry run; no files modified{suffix})",
+                if renamed == 1 { "" } else { "s" }
+            )
+            .yellow()
+            .bold()
+        )?;
+    } else if remaining == 0 {
+        writeln!(
+            out,
+            "{}",
+            format!(
+                "✓ Fixed {renamed} path{}",
+                if renamed == 1 { "" } else { "s" }
+            )
+            .green()
+        )?;
+    } else {
+        writeln!(
+            out,
+            "{}",
+            format!("✗ Fixed {renamed}, {remaining} remaining")
+                .red()
+                .bold()
+        )?;
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct JsonMatcherInfo<'a> {
+    name: &'a str,
+    pattern: &'a str,
+}
+
+#[derive(Serialize)]
+struct JsonMatchersList<'a> {
+    builtin_matchers: Vec<JsonMatcherInfo<'a>>,
+    custom_matchers: Vec<JsonMatcherInfo<'a>>,
+    variables: Vec<String>,
+    functions: Vec<&'a str>,
+}
+
+/// Render all built-in matchers, optional custom matchers from the loaded
+/// config, built-in variables, and built-in DSL functions (`--list-matchers`).
+pub fn write_matchers_list<W: Write>(
+    out: &mut W,
+    builtin_matchers: &[(&str, &str)],
+    custom_matchers: &[(&str, &str)],
+    variables: &[&str],
+    functions: &[&str],
+    format: Format,
+) -> Result<()> {
+    if format == Format::Json {
+        let doc = JsonMatchersList {
+            builtin_matchers: builtin_matchers
+                .iter()
+                .map(|(name, pattern)| JsonMatcherInfo { name, pattern })
+                .collect(),
+            custom_matchers: custom_matchers
+                .iter()
+                .map(|(name, pattern)| JsonMatcherInfo { name, pattern })
+                .collect(),
+            variables: variables.iter().map(|v| format!("${v}")).collect(),
+            functions: functions.to_vec(),
+        };
+        serde_json::to_writer_pretty(&mut *out, &doc)?;
+        writeln!(out)?;
+        return Ok(());
+    }
+
+    writeln!(out, "{}", "Built-in matchers:".bold())?;
+    let name_width = builtin_matchers
+        .iter()
+        .map(|(n, _)| n.len())
+        .max()
+        .unwrap_or(0);
+    for (name, pattern) in builtin_matchers {
+        writeln!(
+            out,
+            "  {:<name_width$}  {}",
+            name.cyan(),
+            format!("/{pattern}/").dimmed()
+        )?;
+    }
+
+    if !custom_matchers.is_empty() {
+        writeln!(out)?;
+        writeln!(out, "{}", "Custom matchers (from config):".bold())?;
+        let custom_width = custom_matchers
+            .iter()
+            .map(|(n, _)| n.len())
+            .max()
+            .unwrap_or(0);
+        for (name, expr) in custom_matchers {
+            writeln!(out, "  {:<custom_width$}  {}", name.cyan(), expr.dimmed())?;
+        }
+    }
+
+    writeln!(out)?;
+    let vars_joined = variables
+        .iter()
+        .map(|v| format!("${v}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    writeln!(out, "{} {vars_joined}", "Built-in variables:".bold())?;
+
+    let fns_joined = functions
+        .iter()
+        .map(|f| format!("{f}()"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    writeln!(out, "{} {fns_joined}", "Built-in functions:".bold())?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{write_report, Format, ReportOptions};
@@ -457,6 +829,8 @@ mod tests {
             LintResult::Failure {
                 path: PathBuf::from("./src/badFile.js"),
                 rule: ".js".to_string(),
+                scope: Some("src/*".to_string()),
+                suggestion: Some("bad-file.js".to_string()),
                 message: "expected kebab-case (e.g. bad-file.js)".to_string(),
             },
         ]
@@ -488,11 +862,15 @@ mod tests {
             LintResult::Failure {
                 path: PathBuf::from("src/One.js"),
                 rule: ".js".to_string(),
+                scope: None,
+                suggestion: Some("one.js".to_string()),
                 message: "expected kebab-case".to_string(),
             },
             LintResult::Failure {
                 path: PathBuf::from("src/Two.js"),
                 rule: ".js".to_string(),
+                scope: None,
+                suggestion: Some("two.js".to_string()),
                 message: "expected kebab-case".to_string(),
             },
         ];
@@ -582,6 +960,8 @@ mod tests {
             result: Some(LintResult::Failure {
                 path: PathBuf::from("./src/BadFile.js"),
                 rule: ".js".to_string(),
+                scope: Some("src/*".to_string()),
+                suggestion: Some("bad-file.js".to_string()),
                 message: "expected kebab-case (failed: kebab-case) (e.g. bad-file.js)".to_string(),
             }),
         };
@@ -652,6 +1032,8 @@ mod tests {
         assert_eq!(reported[0]["status"], "failure");
         assert_eq!(reported[0]["path"], "./src/badFile.js");
         assert_eq!(reported[0]["rule"], ".js");
+        assert_eq!(reported[0]["scope"], "src/*");
+        assert_eq!(reported[0]["suggestion"], "bad-file.js");
         assert_eq!(
             reported[0]["message"],
             "expected kebab-case (e.g. bad-file.js)"
@@ -675,12 +1057,16 @@ mod tests {
         let windows_path = vec![LintResult::Failure {
             path: PathBuf::from(r"src\components\badName.tsx"),
             rule: ".tsx".to_string(),
+            scope: None,
+            suggestion: None,
             message: "nope".to_string(),
         }];
         let (out, _) = render(Format::Json, false, &windows_path);
         let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid json");
 
         assert_eq!(parsed["results"][0]["path"], "src/components/badName.tsx");
+        assert!(parsed["results"][0].get("scope").is_none());
+        assert!(parsed["results"][0].get("suggestion").is_none());
     }
 
     #[test]
@@ -701,6 +1087,8 @@ mod tests {
             LintResult::Failure {
                 path: PathBuf::from("./src/badFile.js"),
                 rule: ".js".to_string(),
+                scope: None,
+                suggestion: None,
                 message: "100% bad\nnext line".to_string(),
             },
         ];

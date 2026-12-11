@@ -1,8 +1,6 @@
+# yaml-language-server: $schema=https://narehart.github.io/lintp/lintp.schema.json
 lintp:
   custom-matchers:
-    snake-case: "matches($BASENAME, /^[a-z0-9]+(?:_[a-z0-9]+)*$/)"
-    kebab-case: "matches($BASENAME, /^[a-z0-9]+(?:-[a-z0-9]+)*$/)"
-    upper-snake: "matches($BASENAME, /^[A-Z0-9]+(?:_[A-Z0-9]+)*$/)"
     kebab-test: 'matches($BASENAME, /^[a-z0-9]+(?:-[a-z0-9]+)*\.test$/)'
 
     # location matchers (paths are relative to the repo root; run lintp
@@ -21,7 +19,7 @@ lintp:
     # decision, so it must be added here to pass
     allowed-root-md: 'in($BASENAME, ["README", "CHANGELOG", "CONTRIBUTING", "AGENTS"])'
     allowed-root-json: 'in($NAME, ["package.json", "package-lock.json", "tsconfig.json", "tsconfig.build.json", "release-please-config.json", ".release-please-manifest.json"])'
-    allowed-root-plain: 'in($NAME, ["LICENSE", ".gitignore", ".gitattributes", ".prettierignore", ".prettierrc", ".editorconfig", ".tool-versions"])'
+    allowed-root-plain: 'in($NAME, ["LICENSE", ".gitignore", ".gitattributes", ".prettierignore", ".prettierrc", ".editorconfig", ".tool-versions", ".pre-commit-hooks.yaml"])'
     allowed-root-dir: 'in($BASENAME, ["src", "tests", "scripts", "docs", "benches", "bin"])'
 
   config:
@@ -46,7 +44,7 @@ lintp:
       rule: 'root && $NAME == "eslint.config.mjs"'
       message: "The only .mjs file is eslint's root config"
     .md:
-      rule: "(root && allowed-root-md) || (in-docs && upper-snake)"
+      rule: "(root && allowed-root-md) || (in-docs && screaming-snake-case)"
       message: "Markdown is either a root meta file (README, CHANGELOG, CONTRIBUTING, AGENTS) or an UPPER_SNAKE doc in docs/"
     .html:
       rule: "kebab-case && in-docs"
