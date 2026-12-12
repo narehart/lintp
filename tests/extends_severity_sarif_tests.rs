@@ -619,3 +619,53 @@ lintp:
 
     Ok(())
 }
+
+#[test]
+fn staged_with_zero_changed_files_emits_empty_valid_sarif() -> Result<()> {
+    let dir = TempDir::new()?;
+    let root = dir.path();
+
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(root)
+        .status()?
+        .success());
+    fs::write(
+        root.join("lintp.yml"),
+        "lintp:\n  config:\n    .ts: kebab-case\n",
+    )?;
+    assert!(Command::new("git")
+        .args(["add", "lintp.yml"])
+        .current_dir(root)
+        .status()?
+        .success());
+    assert!(Command::new("git")
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--no-verify",
+            "-q",
+            "-m",
+            "chore: init",
+        ])
+        .current_dir(root)
+        .status()?
+        .success());
+
+    let out = Command::new(bin())
+        .current_dir(root)
+        .args(["--staged", "--format", "sarif"])
+        .output()?;
+    assert_eq!(out.status.code(), Some(0));
+    let sarif: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(sarif["version"], "2.1.0");
+    assert_eq!(sarif["runs"][0]["tool"]["driver"]["name"], "lintp");
+    assert!(sarif["runs"][0]["results"].as_array().unwrap().is_empty());
+
+    Ok(())
+}
