@@ -10,7 +10,7 @@ use std::process::Command;
 use tempfile::TempDir;
 
 use lintp::config::{lint_config, lint_config_in_dir_with_gitignore, load_config, Severity};
-use lintp::lint::{explain_path, run_lint, LintResult};
+use lintp::lint::{collect_watched_entries, explain_path, run_lint, LintResult};
 
 fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_lintp"))
@@ -153,6 +153,22 @@ fn extends_detects_cycles_and_missing_files() -> Result<()> {
     assert!(
         missing_err.contains("does-not-exist.yml"),
         "got: {missing_err}"
+    );
+
+    // Chain of 34 configs exceeds MAX_EXTENDS_DEPTH (32)
+    let deep_dir = root.join("deep");
+    fs::create_dir_all(&deep_dir)?;
+    for i in 0..33 {
+        fs::write(
+            deep_dir.join(format!("c{i}.yml")),
+            format!("lintp:\n  extends: ./c{}.yml\n", i + 1),
+        )?;
+    }
+    fs::write(deep_dir.join("c33.yml"), "lintp:\n  config: {}\n")?;
+    let depth_err = load_err(&deep_dir.join("c0.yml"));
+    assert!(
+        depth_err.contains("exceeded maximum depth"),
+        "expected max depth guard error, got: {depth_err}"
     );
 
     Ok(())
@@ -515,6 +531,91 @@ fn watch_flag_validates_interval_conflicts_and_missing_paths() -> Result<()> {
         .args(["--watch", "does-not-exist"])
         .output()?;
     assert_eq!(missing.status.code(), Some(2));
+
+    Ok(())
+}
+
+#[test]
+fn collect_watched_entries_respects_ignore_gitignore_symlinks_and_detects_new_files() -> Result<()>
+{
+    let dir = TempDir::new()?;
+    let root = dir.path();
+
+    fs::create_dir_all(root.join("src"))?;
+    fs::create_dir_all(root.join("ignored-dir"))?;
+    fs::create_dir_all(root.join("gitignored-dir"))?;
+    fs::write(root.join("src/good.ts"), "")?;
+    fs::write(root.join("ignored-dir/skip.ts"), "")?;
+    fs::write(root.join("gitignored-dir/hidden.ts"), "")?;
+    fs::write(root.join(".gitignore"), "gitignored-dir/\n")?;
+
+    let cfg_path = root.join("lintp.yml");
+    fs::write(
+        &cfg_path,
+        r#"
+lintp:
+  config:
+    .ts: "kebab-case"
+  ignore:
+    - "lintp.yml"
+    - ".gitignore"
+    - "ignored-dir"
+"#,
+    )?;
+    let cfg = load_config(&cfg_path)?;
+
+    #[cfg(unix)]
+    let _external_dir = {
+        let external = TempDir::new()?;
+        fs::write(external.path().join("outside.ts"), "")?;
+        std::os::unix::fs::symlink(external.path(), root.join("linked-dir"))?;
+        external
+    };
+
+    let targets = vec![root.to_path_buf()];
+    let before = collect_watched_entries(root, &targets, &cfg, true);
+
+    assert!(
+        !before.iter().any(|(p, _)| {
+            p.components().any(|c| {
+                let s = c.as_os_str();
+                s == "ignored-dir" || s == "gitignored-dir"
+            })
+        }),
+        "ignored and gitignored trees must be absent: {before:?}"
+    );
+    assert!(
+        before.contains(&(root.join("src"), true)),
+        "src directory should have is_dir=true: {before:?}"
+    );
+    assert!(
+        before.contains(&(root.join("src/good.ts"), false)),
+        "src/good.ts should have is_dir=false: {before:?}"
+    );
+
+    #[cfg(unix)]
+    {
+        assert!(
+            before.contains(&(root.join("linked-dir"), true)),
+            "symlinked dir should appear with is_dir=true: {before:?}"
+        );
+        assert!(
+            !before
+                .iter()
+                .any(|(p, _)| p.file_name().is_some_and(|n| n == "outside.ts")),
+            "symlinked dir contents must not be traversed: {before:?}"
+        );
+    }
+
+    // Creating a new non-ignored file must change the snapshot
+    let added = root.join("src/added.ts");
+    fs::write(&added, "")?;
+    let after = collect_watched_entries(root, &targets, &cfg, true);
+    assert_ne!(before, after, "new file should change watched snapshot");
+    assert!(
+        after.contains(&(added, false)),
+        "new file should be recorded with is_dir=false: {after:?}"
+    );
 
     Ok(())
 }
