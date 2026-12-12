@@ -180,6 +180,21 @@ For directory sets, the same shape applies to `.dir`:
     message: "new src/ directories must be added to lintp.yml"
 ```
 
+## Nesting Depth, Case Normalization & Gradual Rollout
+
+Combine `$DEPTH`, `lower()`/`upper()`, and `severity: warn` for structural guardrails and incremental adoption:
+
+```yaml
+lintp:
+  config:
+    .dir:
+      rule: "kebab-case && $DEPTH <= 4"
+      message: "Directories must be kebab-case and at most 4 levels deep"
+    .md:
+      rule: 'kebab-case || in(lower($BASENAME), ["readme", "changelog", "license"])'
+      severity: warn
+```
+
 ## Usage in Configuration
 
 To use these patterns in your `lintp.yml`, simply reference them in your `custom-matchers` section:

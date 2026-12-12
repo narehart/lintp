@@ -124,6 +124,7 @@ $BASENAME  # filename without extension      "index.test"
 $EXT       # extension without the dot       "js"
 $PATH      # full file path                  "./src/index.test.js"
 $PARENT    # parent directory path           "./src"
+$DEPTH     # nesting depth under root (int)  1
 $item      # current item inside any(), all(), map(), filter()
 ```
 
@@ -187,11 +188,11 @@ lintp:
     - "*.tmp"
 ```
 
-### Custom failure messages
+### Custom failure messages & severity
 
-Any rule can be a map with a `message` that replaces the raw expression in failure output — point teammates at your conventions doc instead of a regex.
+Any rule can be a map with a `message` that replaces the raw expression in failure output, and an optional `severity` (`error` by default, or `warn`). `severity: warn` reports violations as warnings and still exits `0` unless `--deny-warnings` is passed — ideal for rolling out new conventions gradually.
 
-```yaml title="lintp.yml — custom message"
+```yaml title="lintp.yml — custom message & severity"
 lintp:
   custom-matchers:
     component-file: "matches($BASENAME, /^[A-Z][a-zA-Z0-9]*$/)"
@@ -199,10 +200,24 @@ lintp:
     .tsx:
       rule: "component-file"
       message: "Components must be PascalCase (see CONTRIBUTING.md)"
+    .md:
+      rule: "kebab-case"
+      severity: warn
 ```
 
 ```text title="shell — failure output"
 ✗ src/badName.tsx (.tsx)  Components must be PascalCase (see CONTRIBUTING.md)
+```
+
+### Config inheritance (`extends`)
+
+Share base conventions across packages in a monorepo with `extends:` (a single path or a list of paths, resolved relative to the declaring config file). Layers merge left-to-right so child configs override matching custom matchers, global rules, and scoped rules while inheriting the rest. A config that sets `extends:` can omit `config:`.
+
+```yaml title="packages/web/lintp.yml — extending a base config"
+lintp:
+  extends: ../../lintp.base.yml
+  config:
+    .tsx: "pascal-case"
 ```
 
 ## DSL at a Glance <!-- site:skip -->
@@ -216,6 +231,7 @@ The built-in functions (full documentation with examples in the [DSL Reference](
 | `startsWith(s, prefix)`    | String starts with prefix                         |
 | `endsWith(s, suffix)`      | String ends with suffix                           |
 | `without(s, suffix)`       | Remove a suffix if present                        |
+| `lower(s)` / `upper(s)`    | Convert a string to lowercase / uppercase         |
 | `count(s or list)`         | Length of a string (characters) or list           |
 | `in(item, list)`           | List membership                                   |
 | `any(list, expr)`          | True if any item satisfies `expr` (binds `$item`) |
@@ -237,13 +253,17 @@ lintp --staged                     # lint staged git files and their ancestor di
 lintp --diff origin/main           # lint files changed since a git ref (plus ancestor directories)
 lintp --fix                        # auto-rename failing files/dirs with built-in case suggestions
 lintp --fix --dry-run              # preview --fix renames without modifying files on disk
+lintp --watch                      # re-lint automatically when files, dirs, or config change
+lintp --watch --watch-interval 500 # customize --watch poll interval in ms (default 300, min 50)
 lintp --init                       # generate a starter lintp.yml (infers conventions; honors --config)
 lintp --config custom.yml          # custom config file
 lintp --verbose                    # list passing files + timing (or config summary with --check-config)
 lintp --quiet                      # exit code only, no stdout
+lintp --deny-warnings              # fail (exit 1) when any severity: warn rule is violated
 lintp --max-errors 20              # cap printed failures in human output
 lintp --format json                # machine-readable output
-lintp --format github              # GitHub Actions PR diff annotations (::error ...)
+lintp --format github              # GitHub Actions PR diff annotations (::error / ::warning)
+lintp --format sarif               # SARIF 2.1.0 JSON (GitHub Code Scanning, VS Code, GitLab)
 lintp --color always               # control ANSI colors (auto | always | never)
 lintp --respect-gitignore          # honor .gitignore files (including nested, !negation, .git/info/exclude)
 lintp --check-config               # validate config and report warnings without walking
@@ -254,7 +274,7 @@ lintp --list-matchers              # list built-in matchers, variables, function
 lintp --completions zsh            # print shell completion script (bash | zsh | fish | powershell)
 ```
 
-Exit code `0` when everything passes, `1` on lint violations (or unfixed/dry-run violations under `--fix`), and `2` on configuration, usage, or runtime errors — so CI can distinguish rule failures from broken configs.
+Exit code `0` when everything passes (including warn-only runs unless `--deny-warnings` is set), `1` on lint violations (or unfixed/dry-run violations under `--fix`), and `2` on configuration, usage, or runtime errors — so CI can distinguish rule failures from broken configs.
 
 ### Auto-fixing case violations
 
@@ -265,22 +285,24 @@ Exit code `0` when everything passes, `1` on lint violations (or unfixed/dry-run
 - Refuses to overwrite existing targets or colliding renames (reported as skipped).
 - Preview planned renames without touching disk via `lintp --fix --dry-run`.
 
-### JSON output
+### JSON & SARIF output
 
 `--format json` writes a single JSON document to stdout and nothing else, so
 it can be piped straight into a parser. `summary` always describes the whole
-run; `results` lists the failures, plus the passing paths when `--verbose` is
-given. Failures include optional `scope` (when a path-scoped rule won) and
-`suggestion` (when a built-in case rename applies) fields:
+run; `results` lists the failures and warnings, plus the passing paths when
+`--verbose` is given. Failures include `severity` (`"error"` or `"warn"`), plus
+optional `scope` (when a path-scoped rule won) and `suggestion` (when a
+built-in case rename applies) fields:
 
 ```json title="shell — lintp --format json"
 {
-  "summary": { "checked": 128, "passed": 127, "failed": 1 },
+  "summary": { "checked": 128, "passed": 127, "failed": 1, "warnings": 0 },
   "results": [
     {
       "status": "failure",
       "path": "./src/badFile.js",
       "rule": ".js",
+      "severity": "error",
       "scope": "src/*",
       "suggestion": "bad-file.js",
       "message": "expected kebab-case (e.g. bad-file.js)"
@@ -288,6 +310,8 @@ given. Failures include optional `scope` (when a path-scoped rule won) and
   ]
 }
 ```
+
+Use `--format sarif` to emit a SARIF 2.1.0 JSON report suitable for GitHub Code Scanning (`github/codeql-action/upload-sarif`), VS Code SARIF Viewer, and GitLab SAST.
 
 Paths use forward slashes on every platform. On normal lint runs, a configuration error reports on stderr and exits `2`, leaving stdout empty rather than emitting a partial document; with `--check-config --format json`, invalid configs emit `{ "valid": false, "config": "...", "error": "..." }` on stdout and exit `2`. When a rule is a chain of `&&` conditions, the failing condition(s) are listed in the `(failed: …)` suffix, and built-in case rules include an `(e.g. …)` rename hint.
 

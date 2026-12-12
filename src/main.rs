@@ -10,13 +10,13 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use walkdir::WalkDir;
 
 use lintp::{config, dsl, lint};
 
 mod report;
-use report::{Format, ReportOptions};
+use report::{Format, ReportOptions, SarifFinding};
 
 /// Filenames checked during automatic config discovery, in priority order.
 const CONFIG_FILENAMES: &[&str] = &["lintp.yml", "lintp.yaml"];
@@ -39,6 +39,8 @@ Examples:
   lintp --staged                 Lint only files staged in git
   lintp --diff origin/main       Lint files changed since origin/main
   lintp --fix --dry-run          Preview automatic renames for case violations
+  lintp --watch                  Re-lint automatically when files or config change
+  lintp --format sarif           Emit SARIF 2.1.0 for GitHub Code Scanning / IDEs
   lintp --init                   Generate a starter lintp.yml
   lintp --explain src/main.rs    Show which rule applies to one or more paths
   lintp --list-matchers          List built-in matchers, variables, and functions
@@ -82,12 +84,24 @@ struct Cli {
     #[arg(long)]
     respect_gitignore: bool,
 
+    /// Treat `severity: warn` rule violations as errors (exit code 1)
+    #[arg(long)]
+    deny_warnings: bool,
+
     /// Cap the number of failure lines printed in human output
     #[arg(long, value_name = "N")]
     max_errors: Option<usize>,
 
+    /// Re-lint automatically when watched files, directories, or config files change
+    #[arg(long, conflicts_with_all = ["init", "check_config", "explain", "completions", "list_matchers", "staged", "diff", "fix"])]
+    watch: bool,
+
+    /// Poll interval in milliseconds for `--watch` (minimum 50)
+    #[arg(long, value_name = "MS", requires = "watch", default_value_t = 300)]
+    watch_interval: u64,
+
     /// Automatically rename failing files and directories when a built-in case suggestion exists
-    #[arg(long, conflicts_with_all = ["init", "check_config", "explain", "completions", "list_matchers"])]
+    #[arg(long, conflicts_with_all = ["init", "check_config", "explain", "completions", "list_matchers", "watch"])]
     fix: bool,
 
     /// Preview `--fix` renames without modifying files on disk
@@ -615,11 +629,14 @@ fn run() -> Result<CliOutcome> {
 
     if cli.check_config {
         return run_check_config(
-            cli.config,
-            cli.format,
-            cli.quiet,
-            cli.strict,
-            cli.verbose,
+            CheckConfigOptions {
+                explicit_config: cli.config,
+                format: cli.format,
+                quiet: cli.quiet,
+                strict: cli.strict,
+                verbose: cli.verbose,
+                respect_gitignore: cli.respect_gitignore,
+            },
             &targets[0],
             &mut out,
         );
@@ -640,12 +657,53 @@ fn run() -> Result<CliOutcome> {
             )?);
         }
         let passed = if cli.quiet {
-            explanations
-                .iter()
-                .all(|e| !matches!(e.result, Some(lint::LintResult::Failure { .. })))
+            explanations.iter().all(|e| {
+                !e.result
+                    .as_ref()
+                    .is_some_and(|r| r.is_blocking(cli.deny_warnings))
+            })
         } else {
-            report::write_explanations(&mut out, &explanations, cli.format)?
+            report::write_explanations(&mut out, &explanations, cli.format, cli.deny_warnings)?
         };
+        return Ok(if passed {
+            CliOutcome::Passed
+        } else {
+            CliOutcome::LintFailed
+        });
+    }
+
+    if cli.watch {
+        if cli.watch_interval < 50 {
+            bail!("--watch-interval must be at least 50ms");
+        }
+        for target in &targets {
+            if !target.exists() {
+                bail!("Path not found: {}", target.display());
+            }
+        }
+        let stderr = std::io::stderr();
+        let mut err_out = stderr.lock();
+        let passed = run_watch_loop(
+            &WatchOptions {
+                config_path,
+                root,
+                targets,
+                format: cli.format,
+                report_opts: ReportOptions {
+                    verbose: cli.verbose,
+                    max_errors: cli.max_errors,
+                    elapsed: None,
+                    deny_warnings: cli.deny_warnings,
+                },
+                quiet: cli.quiet,
+                respect_gitignore: cli.respect_gitignore,
+                interval: Duration::from_millis(cli.watch_interval),
+                max_reloads: None,
+            },
+            Some(config),
+            &mut out,
+            &mut err_out,
+        )?;
         return Ok(if passed {
             CliOutcome::Passed
         } else {
@@ -660,13 +718,8 @@ fn run() -> Result<CliOutcome> {
             if !cli.quiet {
                 match cli.format {
                     Format::Human => writeln!(out, "{}", "✓ 0 changed files".green())?,
-                    Format::Json => {
-                        report::write_report(
-                            &mut out,
-                            &[],
-                            Format::Json,
-                            ReportOptions::default(),
-                        )?;
+                    Format::Json | Format::Sarif => {
+                        report::write_report(&mut out, &[], cli.format, ReportOptions::default())?;
                     }
                     Format::Github => {}
                 }
@@ -699,9 +752,9 @@ fn run() -> Result<CliOutcome> {
     if cli.fix {
         let fix_report = lint::apply_fixes(&results, cli.dry_run);
         let passed = if cli.quiet {
-            fix_report.is_clean()
+            fix_report.is_clean_with(cli.deny_warnings)
         } else {
-            report::write_fix_report(&mut out, &fix_report, cli.format)?
+            report::write_fix_report(&mut out, &fix_report, cli.format, cli.deny_warnings)?
         };
         return Ok(if passed {
             CliOutcome::Passed
@@ -711,9 +764,7 @@ fn run() -> Result<CliOutcome> {
     }
 
     let passed = if cli.quiet {
-        !results
-            .iter()
-            .any(|r| matches!(r, lint::LintResult::Failure { .. }))
+        !results.iter().any(|r| r.is_blocking(cli.deny_warnings))
     } else {
         report::write_report(
             &mut out,
@@ -723,6 +774,7 @@ fn run() -> Result<CliOutcome> {
                 verbose: cli.verbose,
                 max_errors: cli.max_errors,
                 elapsed: Some(elapsed),
+                deny_warnings: cli.deny_warnings,
             },
         )?
     };
@@ -783,15 +835,29 @@ fn run_list_matchers(
     )
 }
 
-fn run_check_config(
+#[allow(clippy::struct_excessive_bools)]
+struct CheckConfigOptions {
     explicit_config: Option<PathBuf>,
     format: Format,
     quiet: bool,
     strict: bool,
     verbose: bool,
+    respect_gitignore: bool,
+}
+
+fn run_check_config(
+    opts: CheckConfigOptions,
     first_target: &Path,
     out: &mut impl Write,
 ) -> Result<CliOutcome> {
+    let CheckConfigOptions {
+        explicit_config,
+        format,
+        quiet,
+        strict,
+        verbose,
+        respect_gitignore,
+    } = opts;
     let loaded = resolve_config_path(explicit_config, first_target)
         .map_err(|err| (None, err))
         .and_then(|(config_path, auto)| {
@@ -803,14 +869,31 @@ fn run_check_config(
     let (config_path, auto_discovered, config) = match loaded {
         Ok(triple) => triple,
         Err((maybe_path, err)) => {
-            if !quiet && format == Format::Json {
-                let doc = serde_json::json!({
-                    "valid": false,
-                    "config": maybe_path.as_deref().map(display_rel_to_cwd),
-                    "error": format!("{err:#}").replace(": \n", ":\n"),
-                });
-                serde_json::to_writer_pretty(&mut *out, &doc)?;
-                writeln!(out)?;
+            if !quiet && matches!(format, Format::Json | Format::Sarif) {
+                let err_msg = format!("{err:#}").replace(": \n", ":\n");
+                if format == Format::Json {
+                    let doc = serde_json::json!({
+                        "valid": false,
+                        "config": maybe_path.as_deref().map(display_rel_to_cwd),
+                        "error": err_msg,
+                    });
+                    serde_json::to_writer_pretty(&mut *out, &doc)?;
+                    writeln!(out)?;
+                } else {
+                    let uri = maybe_path
+                        .as_deref()
+                        .map_or_else(|| "lintp.yml".to_string(), display_rel_to_cwd);
+                    report::write_sarif_findings(
+                        out,
+                        &[SarifFinding {
+                            rule_id: "config/error",
+                            rule_description: "Invalid lintp configuration".to_string(),
+                            severity: config::Severity::Error,
+                            uri,
+                            message: err_msg,
+                        }],
+                    )?;
+                }
                 return Ok(CliOutcome::AlreadyReportedError);
             }
             return Err(err);
@@ -818,7 +901,7 @@ fn run_check_config(
     };
 
     let root = determine_root(&config_path, auto_discovered, &[first_target.to_path_buf()]);
-    let warnings = config::lint_config_in_dir(&config, &root);
+    let warnings = config::lint_config_in_dir_with_gitignore(&config, &root, respect_gitignore);
     let strict_failed = strict && !warnings.is_empty();
     if !quiet {
         let shown = display_rel_to_cwd(&config_path);
@@ -855,6 +938,24 @@ fn run_check_config(
                     )?;
                 }
             }
+            Format::Sarif => {
+                let severity = if strict {
+                    config::Severity::Error
+                } else {
+                    config::Severity::Warn
+                };
+                let findings: Vec<SarifFinding<'_>> = warnings
+                    .iter()
+                    .map(|warning| SarifFinding {
+                        rule_id: "config/warning",
+                        rule_description: "Lintp configuration warning".to_string(),
+                        severity,
+                        uri: shown.clone(),
+                        message: warning.clone(),
+                    })
+                    .collect();
+                report::write_sarif_findings(out, &findings)?;
+            }
             Format::Json => {
                 let mut doc = serde_json::json!({
                     "valid": !strict_failed,
@@ -880,6 +981,7 @@ fn run_check_config(
                         .collect();
                     scope_names.sort_unstable();
                     doc["summary"] = serde_json::json!({
+                        "extends": config.raw.lintp.extends,
                         "custom_matchers": matcher_names,
                         "global_rules": config.raw.lintp.config.global_rules.len(),
                         "path_scopes": scope_names,
@@ -901,6 +1003,15 @@ fn run_check_config(
 
 fn write_config_summary(out: &mut impl Write, config: &config::ParsedConfig) -> Result<()> {
     let lintp = &config.raw.lintp;
+    if !lintp.extends.is_empty() {
+        writeln!(
+            out,
+            "  {} {}",
+            "extends:".dimmed(),
+            lintp.extends.join(", ")
+        )?;
+    }
+
     let mut matchers: Vec<(&str, &str)> = lintp
         .custom_matchers
         .iter()
@@ -920,17 +1031,22 @@ fn write_config_summary(out: &mut impl Write, config: &config::ParsedConfig) -> 
         }
     }
 
-    let mut globals: Vec<(&str, &str)> = lintp
+    let mut globals: Vec<(&str, &str, config::Severity)> = lintp
         .config
         .global_rules
         .iter()
-        .map(|(k, v)| (k.as_str(), v.rule.as_str()))
+        .map(|(k, v)| (k.as_str(), v.rule.as_str(), v.severity))
         .collect();
-    globals.sort_by_key(|(k, _)| *k);
+    globals.sort_by_key(|(k, _, _)| *k);
     if !globals.is_empty() {
         writeln!(out, "  {} ({}):", "global rules".dimmed(), globals.len())?;
-        for (key, rule) in globals {
-            writeln!(out, "    {key} -> {rule}")?;
+        for (key, rule, severity) in globals {
+            let sev_tag = if severity == config::Severity::Warn {
+                format!(" {}", "[warn]".yellow())
+            } else {
+                String::new()
+            };
+            writeln!(out, "    {key} -> {rule}{sev_tag}")?;
         }
     }
 
@@ -964,6 +1080,186 @@ fn write_config_summary(out: &mut impl Write, config: &config::ParsedConfig) -> 
     Ok(())
 }
 
+struct WatchOptions {
+    config_path: PathBuf,
+    root: PathBuf,
+    targets: Vec<PathBuf>,
+    format: Format,
+    report_opts: ReportOptions,
+    quiet: bool,
+    respect_gitignore: bool,
+    interval: Duration,
+    max_reloads: Option<usize>,
+}
+
+fn collect_config_stamps(paths: &[PathBuf]) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    let mut stamps: Vec<(PathBuf, Option<Vec<u8>>)> = paths
+        .iter()
+        .map(|p| (p.clone(), std::fs::read(p).ok()))
+        .collect();
+    stamps.sort_by(|a, b| a.0.cmp(&b.0));
+    stamps
+}
+
+fn execute_watch_pass(
+    opts: &WatchOptions,
+    cfg: &config::ParsedConfig,
+    out: &mut impl Write,
+) -> Result<bool> {
+    let started = Instant::now();
+    let results = lint::run_lint_with_options(
+        &opts.root,
+        &opts.targets,
+        cfg,
+        lint::LintOptions {
+            respect_gitignore: opts.respect_gitignore,
+            recurse_dirs: true,
+            verbose: false,
+        },
+    )?;
+    let elapsed = started.elapsed();
+
+    let passed = if opts.quiet {
+        !results
+            .iter()
+            .any(|r| r.is_blocking(opts.report_opts.deny_warnings))
+    } else {
+        report::write_report(
+            out,
+            &results,
+            opts.format,
+            ReportOptions {
+                elapsed: Some(elapsed),
+                ..opts.report_opts
+            },
+        )?
+    };
+    out.flush()?;
+    Ok(passed)
+}
+
+fn watched_config_paths(config_path: &Path, cfg: Option<&config::ParsedConfig>) -> Vec<PathBuf> {
+    let mut paths = vec![config_path.to_path_buf()];
+    if let Some(parsed) = cfg {
+        for p in &parsed.loaded_files {
+            if !paths.contains(p) {
+                paths.push(p.clone());
+            }
+        }
+    }
+    paths
+}
+
+fn run_watch_loop(
+    opts: &WatchOptions,
+    initial_config: Option<config::ParsedConfig>,
+    out: &mut impl Write,
+    err_out: &mut impl Write,
+) -> Result<bool> {
+    let interval = opts.interval;
+    run_watch_with_hook(opts, initial_config, out, err_out, |_| {
+        std::thread::sleep(interval);
+    })
+}
+
+fn run_watch_with_hook<F>(
+    opts: &WatchOptions,
+    initial_config: Option<config::ParsedConfig>,
+    out: &mut impl Write,
+    err_out: &mut impl Write,
+    mut wait_step: F,
+) -> Result<bool>
+where
+    F: FnMut(usize),
+{
+    let mut current_config = match initial_config {
+        Some(cfg) => Some(cfg),
+        None => Some(config::load_config(&opts.config_path)?),
+    };
+    let mut config_files = watched_config_paths(&opts.config_path, current_config.as_ref());
+    let mut last_config_stamps = collect_config_stamps(&config_files);
+    let mut last_entries = current_config.as_ref().map_or_else(Vec::new, |cfg| {
+        lint::collect_watched_entries(&opts.root, &opts.targets, cfg, opts.respect_gitignore)
+    });
+
+    let mut last_passed = match current_config.as_ref() {
+        Some(cfg) => execute_watch_pass(opts, cfg, out)?,
+        None => false,
+    };
+
+    if !opts.quiet && opts.format == Format::Human {
+        writeln!(
+            out,
+            "{}",
+            format!(
+                "Watching for changes every {}ms (Ctrl-C to stop)…",
+                opts.interval.as_millis()
+            )
+            .dimmed()
+        )?;
+        out.flush()?;
+    }
+
+    let mut reloads = 0usize;
+    let mut ticks = 0usize;
+    loop {
+        if opts.max_reloads.is_some_and(|limit| reloads >= limit) {
+            return Ok(last_passed);
+        }
+        wait_step(ticks);
+        ticks += 1;
+
+        let next_config_stamps = collect_config_stamps(&config_files);
+        if next_config_stamps != last_config_stamps {
+            last_config_stamps = next_config_stamps;
+            match config::load_config(&opts.config_path) {
+                Ok(cfg) => {
+                    config_files = watched_config_paths(&opts.config_path, Some(&cfg));
+                    last_config_stamps = collect_config_stamps(&config_files);
+                    last_entries = lint::collect_watched_entries(
+                        &opts.root,
+                        &opts.targets,
+                        &cfg,
+                        opts.respect_gitignore,
+                    );
+                    if !opts.quiet && opts.format == Format::Human {
+                        writeln!(out, "\n{}", "— Config reloaded —".dimmed())?;
+                    }
+                    last_passed = execute_watch_pass(opts, &cfg, out)?;
+                    current_config = Some(cfg);
+                }
+                Err(err) => {
+                    current_config = None;
+                    last_passed = false;
+                    if !opts.quiet {
+                        writeln!(err_out, "{} {err}", "error:".red().bold())?;
+                        err_out.flush()?;
+                    }
+                }
+            }
+            reloads += 1;
+            continue;
+        }
+
+        if let Some(cfg) = current_config.as_ref() {
+            let next_entries = lint::collect_watched_entries(
+                &opts.root,
+                &opts.targets,
+                cfg,
+                opts.respect_gitignore,
+            );
+            if next_entries != last_entries {
+                last_entries = next_entries;
+                if !opts.quiet && opts.format == Format::Human {
+                    writeln!(out, "\n{}", "— Change detected —".dimmed())?;
+                }
+                last_passed = execute_watch_pass(opts, cfg, out)?;
+                reloads += 1;
+            }
+        }
+    }
+}
+
 fn print_error(err: &anyhow::Error) {
     let msg = format!("{err:#}").replace(": \n", ":\n");
     match msg.split_once("\nhint: ") {
@@ -984,5 +1280,77 @@ fn main() {
             print_error(&err);
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{run_watch_with_hook, WatchOptions};
+    use crate::report::{Format, ReportOptions};
+    use std::fs;
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    #[test]
+    fn watch_loop_detects_new_file_and_recovers_from_invalid_config() {
+        colored::control::set_override(false);
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+        let cfg_path = root.join("lintp.yml");
+        fs::write(
+            &cfg_path,
+            "lintp:\n  config:\n    .ts: \"kebab-case\"\n  ignore:\n    - \"lintp.yml\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("good-file.ts"), "").unwrap();
+
+        let bad_file = root.join("BadFile.ts");
+        let cfg_clone = cfg_path.clone();
+
+        let mut out = Vec::new();
+        let mut err_out = Vec::new();
+        let passed = run_watch_with_hook(
+            &WatchOptions {
+                config_path: cfg_path,
+                root: root.clone(),
+                targets: vec![root],
+                format: Format::Human,
+                report_opts: ReportOptions::default(),
+                quiet: false,
+                respect_gitignore: false,
+                interval: Duration::from_millis(300),
+                max_reloads: Some(3),
+            },
+            None,
+            &mut out,
+            &mut err_out,
+            |tick| match tick {
+                0 => fs::write(&bad_file, "").unwrap(),
+                1 => fs::write(&cfg_clone, "lintp:\n  config: [invalid\n").unwrap(),
+                2 => {} // unchanged invalid config should not re-trigger or spam
+                _ => fs::write(
+                    &cfg_clone,
+                    "lintp:\n  config:\n    .ts: \"pascal-case || kebab-case\"\n  ignore:\n    - \"lintp.yml\"\n",
+                )
+                .unwrap(),
+            },
+        )
+        .unwrap();
+
+        let stdout = String::from_utf8(out).unwrap();
+        let stderr = String::from_utf8(err_out).unwrap();
+        assert!(
+            passed,
+            "expected final reload to pass; stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(stdout.contains("Watching for changes"), "stdout:\n{stdout}");
+        assert!(stdout.contains("Change detected"), "stdout:\n{stdout}");
+        assert!(stdout.contains("BadFile.ts"), "stdout:\n{stdout}");
+        assert_eq!(
+            stderr.matches("error:").count(),
+            1,
+            "expected exactly one invalid-config error (no spam on idle tick); stderr:\n{stderr}"
+        );
+        assert!(stdout.contains("Config reloaded"), "stdout:\n{stdout}");
     }
 }

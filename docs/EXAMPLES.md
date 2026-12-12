@@ -565,6 +565,22 @@ lintp:
     - "*.log"
 ```
 
+### Shared Monorepo Base Config (`extends` & `severity: warn`)
+
+Place shared matchers and defaults in a root base config, then extend it from individual packages:
+
+```yaml
+# packages/web/lintp.yml
+lintp:
+  extends: ../../lintp.base.yml
+  config:
+    .tsx: "pascal-case"
+    .ts:
+      rule: "kebab-case && $DEPTH <= 5"
+      severity: warn
+      message: "Prefer kebab-case and <= 5 nesting levels for TypeScript files"
+```
+
 These examples demonstrate various real-world scenarios and how to configure lintp for different project types and requirements.
 
 ## Cross-References <!-- site:skip -->

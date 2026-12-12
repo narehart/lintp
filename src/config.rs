@@ -1,12 +1,27 @@
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_norway::Value;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::dsl::ast::Expression;
 use crate::dsl::evaluator::{builtin_matcher, builtin_matcher_names};
 use crate::dsl::parser::parse_expression;
+use crate::gitignore::GitignoreMatcher;
+
+/// Maximum depth allowed for chained `extends:` config inheritance.
+const MAX_EXTENDS_DEPTH: usize = 32;
+
+/// How a failing rule affects linting output and exit codes.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    /// Violation fails the lint run (exit code 1).
+    #[default]
+    Error,
+    /// Violation is reported as a warning and exits 0 unless `--deny-warnings` is set.
+    Warn,
+}
 
 /// Top-level shape of a `lintp.yml` config file: a single `lintp:` key.
 #[derive(Debug, Deserialize)]
@@ -21,6 +36,11 @@ pub struct Config {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LintPConfig {
+    /// Optional base config path(s) (`extends:` in YAML) merged before this
+    /// file's matchers, rules, and ignore patterns.
+    #[serde(default, deserialize_with = "deserialize_extends")]
+    pub extends: Vec<String>,
+
     /// Named DSL expressions (`custom-matchers:` in YAML) that rules can
     /// reference by name instead of repeating the expression inline.
     #[serde(rename = "custom-matchers", default)]
@@ -40,26 +60,94 @@ pub struct LintPConfig {
     pub respect_gitignore: bool,
 }
 
+/// Raw YAML shape used during `extends:` resolution so omitted `config:` and
+/// `respect-gitignore:` fields inherit cleanly from parent configs.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfigFile {
+    #[serde(rename = "lintp")]
+    lintp: RawLintPConfig,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLintPConfig {
+    #[serde(default, deserialize_with = "deserialize_extends")]
+    extends: Vec<String>,
+    #[serde(rename = "custom-matchers", default)]
+    custom_matchers: HashMap<String, String>,
+    #[serde(default, deserialize_with = "deserialize_optional_rule_config")]
+    config: Option<RuleConfig>,
+    #[serde(default)]
+    ignore: Vec<String>,
+    #[serde(rename = "respect-gitignore", default)]
+    respect_gitignore: Option<bool>,
+}
+
 /// A rule expression plus an optional human-readable message shown instead
-/// of the raw expression when the rule fails.
-#[derive(Debug, Clone)]
+/// of the raw expression when the rule fails, and its [`Severity`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleEntry {
     /// The DSL expression a path must satisfy.
     pub rule: String,
     /// Shown instead of the raw expression when the rule fails.
     pub message: Option<String>,
+    /// Whether failing this rule is an error (exit 1) or warning (exit 0 unless `--deny-warnings`).
+    pub severity: Severity,
 }
 
 /// Parsed form of the `config:` block: rule keys are extension patterns
 /// (`.js`, `.dir`, `.*`), optionally nested under a path glob to scope them
 /// to part of the tree.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct RuleConfig {
     /// Extension rules that apply everywhere (not nested under a path glob).
     pub global_rules: HashMap<String, RuleEntry>,
     /// Extension rules nested under a path glob, keyed by that glob. When a
     /// path matches more than one glob, the most specific pattern wins.
     pub path_rules: HashMap<String, HashMap<String, RuleEntry>>,
+}
+
+fn deserialize_extends<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+
+    let raw = Value::deserialize(deserializer)?;
+    let list = match raw {
+        Value::String(s) => vec![s],
+        Value::Sequence(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Value::String(s) = item else {
+                    return Err(D::Error::custom(
+                        "'extends' entries must be config file path strings",
+                    ));
+                };
+                out.push(s);
+            }
+            out
+        }
+        _ => {
+            return Err(D::Error::custom(
+                "'extends' must be a string path or a list of string paths",
+            ));
+        }
+    };
+    for entry in &list {
+        if entry.trim().is_empty() {
+            return Err(D::Error::custom("'extends' paths cannot be empty"));
+        }
+    }
+    Ok(list)
+}
+
+fn deserialize_optional_rule_config<'de, D>(deserializer: D) -> Result<Option<RuleConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_rule_config(deserializer).map(Some)
 }
 
 /// Expand glob-style brace alternation: `.{png,jpg}` → `[".png", ".jpg"]`,
@@ -174,6 +262,7 @@ where
                         RuleEntry {
                             rule: s.clone(),
                             message: None,
+                            severity: Severity::Error,
                         },
                     );
                 }
@@ -221,11 +310,12 @@ where
                         return Err(D::Error::custom("Config keys must be strings"));
                     };
 
-                    // Extract the nested value: a rule string or {rule, message}
+                    // Extract the nested value: a rule string or {rule, message, severity}
                     let entry = match nested_value {
                         Value::String(s) => RuleEntry {
                             rule: s,
                             message: None,
+                            severity: Severity::Error,
                         },
                         Value::Mapping(rule_map_value) => {
                             rule_entry_from_mapping::<D>(&nested_key, rule_map_value)?
@@ -271,6 +361,7 @@ where
 
     let mut rule = None;
     let mut message = None;
+    let mut severity = Severity::Error;
 
     for (option_key, option_value) in mapping {
         let Value::String(option_name) = option_key else {
@@ -286,9 +377,20 @@ where
         match option_name.as_str() {
             "rule" => rule = Some(option_string),
             "message" => message = Some(option_string),
+            "severity" => {
+                severity = match option_string.as_str() {
+                    "error" => Severity::Error,
+                    "warn" => Severity::Warn,
+                    other => {
+                        return Err(D::Error::custom(format!(
+                            "Invalid severity '{other}' for rule '{key}': expected 'error' or 'warn'"
+                        )));
+                    }
+                };
+            }
             other => {
                 return Err(D::Error::custom(format!(
-                    "Unknown option '{other}' for rule '{key}': expected 'rule' or 'message'"
+                    "Unknown option '{other}' for rule '{key}': expected 'rule', 'message', or 'severity'"
                 )));
             }
         }
@@ -297,25 +399,40 @@ where
     let rule =
         rule.ok_or_else(|| D::Error::custom(format!("Rule '{key}' is missing the 'rule' field")))?;
 
-    Ok(RuleEntry { rule, message })
+    Ok(RuleEntry {
+        rule,
+        message,
+        severity,
+    })
 }
 
-/// Load and validate a `lintp.yml` config file at `path`.
-///
-/// Rules, custom matchers, and ignore patterns are all parsed and validated
-/// up front, so configuration mistakes (bad YAML, invalid glob or rule
-/// syntax, unknown matcher references, etc.) surface here instead of mid-lint.
-///
-/// # Errors
-///
-/// Returns [`crate::Error::ConfigNotFound`] if `path` does not exist,
-/// [`crate::Error::Io`] if it exists but can't be read,
-/// [`crate::Error::ConfigParse`] if it is not valid YAML or doesn't match
-/// the expected `lintp.yml` shape, [`crate::Error::Glob`] if an `ignore:`
-/// pattern fails to compile, or [`crate::Error::Dsl`] if a matcher name is
-/// shadowed by a boolean literal, a rule or custom-matcher expression fails
-/// to parse, or a rule references an undefined custom matcher.
-pub fn load_config(path: &Path) -> std::result::Result<ParsedConfig, crate::Error> {
+/// Read and recursively resolve `extends:` chains starting from `path`,
+/// merging base configs left-to-right with the child winning on conflicts.
+fn load_merged_config(
+    path: &Path,
+    visiting: &mut Vec<PathBuf>,
+    loaded_files: &mut Vec<PathBuf>,
+) -> std::result::Result<RawLintPConfig, crate::Error> {
+    if visiting.len() >= MAX_EXTENDS_DEPTH {
+        return Err(crate::Error::Dsl(format!(
+            "Config extends chain exceeded maximum depth of {MAX_EXTENDS_DEPTH} at '{}'",
+            path.display()
+        )));
+    }
+
+    let canonical_key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if visiting.contains(&canonical_key) {
+        let chain = visiting
+            .iter()
+            .chain(std::iter::once(&canonical_key))
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        return Err(crate::Error::Dsl(format!(
+            "Circular config extends detected: {chain}"
+        )));
+    }
+
     let config_str = std::fs::read_to_string(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             crate::Error::ConfigNotFound {
@@ -329,11 +446,119 @@ pub fn load_config(path: &Path) -> std::result::Result<ParsedConfig, crate::Erro
         }
     })?;
 
-    let config: Config =
+    let raw_file: RawConfigFile =
         serde_norway::from_str(&config_str).map_err(|e| crate::Error::ConfigParse {
             path: path.to_path_buf(),
             source: e,
         })?;
+    let child = raw_file.lintp;
+
+    if child.config.is_none() && child.extends.is_empty() {
+        // Re-parse into strict `Config` to surface the standard serde missing-field error.
+        let _: Config =
+            serde_norway::from_str(&config_str).map_err(|e| crate::Error::ConfigParse {
+                path: path.to_path_buf(),
+                source: e,
+            })?;
+    }
+
+    if !loaded_files.iter().any(|existing| {
+        existing.canonicalize().unwrap_or_else(|_| existing.clone()) == canonical_key
+    }) {
+        loaded_files.push(path.to_path_buf());
+    }
+    visiting.push(canonical_key);
+
+    let mut merged = RawLintPConfig {
+        extends: child.extends.clone(),
+        custom_matchers: HashMap::new(),
+        config: Some(RuleConfig::default()),
+        ignore: Vec::new(),
+        respect_gitignore: None,
+    };
+    let mut seen_ignores = HashSet::new();
+
+    let base_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+
+    for ext_ref in &child.extends {
+        let ext_path = if Path::new(ext_ref).is_absolute() {
+            PathBuf::from(ext_ref)
+        } else {
+            base_dir.join(ext_ref)
+        };
+        let parent_cfg = load_merged_config(&ext_path, visiting, loaded_files)?;
+        merge_raw_layer(&mut merged, parent_cfg, &mut seen_ignores);
+    }
+
+    merge_raw_layer(&mut merged, child, &mut seen_ignores);
+    visiting.pop();
+
+    Ok(merged)
+}
+
+fn merge_raw_layer(
+    target: &mut RawLintPConfig,
+    layer: RawLintPConfig,
+    seen_ignores: &mut HashSet<String>,
+) {
+    target.custom_matchers.extend(layer.custom_matchers);
+
+    if let (Some(target_cfg), Some(layer_cfg)) = (target.config.as_mut(), layer.config) {
+        target_cfg.global_rules.extend(layer_cfg.global_rules);
+        for (scope, rules) in layer_cfg.path_rules {
+            target_cfg
+                .path_rules
+                .entry(scope)
+                .or_default()
+                .extend(rules);
+        }
+    }
+
+    for pattern in layer.ignore {
+        if seen_ignores.insert(pattern.clone()) {
+            target.ignore.push(pattern);
+        }
+    }
+
+    if layer.respect_gitignore.is_some() {
+        target.respect_gitignore = layer.respect_gitignore;
+    }
+}
+
+/// Load and validate a `lintp.yml` config file at `path`.
+///
+/// Resolves any `extends:` base configs recursively (relative to each declaring
+/// config file), merges them left-to-right with the child overriding parent
+/// definitions, and validates every rule, custom matcher, and ignore pattern up
+/// front so configuration mistakes surface here instead of mid-lint.
+///
+/// # Errors
+///
+/// Returns [`crate::Error::ConfigNotFound`] if `path` (or an extended file)
+/// does not exist, [`crate::Error::Io`] if it exists but can't be read,
+/// [`crate::Error::ConfigParse`] if it is not valid YAML or doesn't match
+/// the expected `lintp.yml` shape, [`crate::Error::Glob`] if an `ignore:`
+/// pattern fails to compile, or [`crate::Error::Dsl`] if a matcher name is
+/// shadowed by a boolean literal, an `extends:` cycle is detected, a rule or
+/// custom-matcher expression fails to parse, or a rule references an undefined
+/// custom matcher.
+pub fn load_config(path: &Path) -> std::result::Result<ParsedConfig, crate::Error> {
+    let mut visiting = Vec::new();
+    let mut loaded_files = Vec::new();
+    let merged = load_merged_config(path, &mut visiting, &mut loaded_files)?;
+
+    let config = Config {
+        lintp: LintPConfig {
+            extends: merged.extends,
+            custom_matchers: merged.custom_matchers,
+            config: merged.config.unwrap_or_default(),
+            ignore: merged.ignore,
+            respect_gitignore: merged.respect_gitignore.unwrap_or(false),
+        },
+    };
 
     // Validate ignore patterns up front so a bad pattern fails at load time
     // with the config location.
@@ -368,13 +593,14 @@ pub fn load_config(path: &Path) -> std::result::Result<ParsedConfig, crate::Erro
         raw: config,
         parsed_matchers,
         parsed_rules,
+        loaded_files,
     })
 }
 
 /// A loaded `lintp.yml`, with matchers and rules pre-parsed into DSL
 /// expressions so linting doesn't re-parse the same strings per file.
 pub struct ParsedConfig {
-    /// The deserialized config as written in YAML.
+    /// The deserialized (and merged, if `extends:` was used) config.
     pub raw: Config,
     /// Custom matchers (`custom-matchers:`), parsed into expressions and
     /// keyed by name.
@@ -382,6 +608,9 @@ pub struct ParsedConfig {
     /// Every distinct rule string, pre-parsed. Populated by `load_config`;
     /// rules missing from this map are parsed lazily during linting.
     pub parsed_rules: HashMap<String, Expression>,
+    /// All config file paths read while loading (root config plus any `extends:`
+    /// parents), used by `--watch` to reload on config edits.
+    pub loaded_files: Vec<PathBuf>,
 }
 
 /// Eagerly parse all global and path-scoped rules and check that every
@@ -517,7 +746,7 @@ fn parse_matcher_recursive(
 }
 
 /// Built-in variable names valid in every rule expression.
-const BUILTIN_VARS: &[&str] = &["NAME", "BASENAME", "EXT", "PATH", "PARENT"];
+const BUILTIN_VARS: &[&str] = &["NAME", "BASENAME", "EXT", "PATH", "PARENT", "DEPTH"];
 
 /// Built-in functions and their inclusive `(min, max)` argument counts.
 const BUILTIN_FUNCTION_ARITIES: &[(&str, usize, usize)] = &[
@@ -527,6 +756,8 @@ const BUILTIN_FUNCTION_ARITIES: &[(&str, usize, usize)] = &[
     ("contains", 2, 2),
     ("startsWith", 2, 2),
     ("endsWith", 2, 2),
+    ("lower", 1, 1),
+    ("upper", 1, 1),
     ("exists", 1, 3),
     ("siblings", 1, 1),
     ("children", 1, 1),
@@ -538,7 +769,7 @@ const BUILTIN_FUNCTION_ARITIES: &[(&str, usize, usize)] = &[
     ("count", 1, 1),
 ];
 
-/// Names of all built-in file variables (`NAME`, `BASENAME`, `EXT`, `PATH`, `PARENT`).
+/// Names of all built-in file variables (`NAME`, `BASENAME`, `EXT`, `PATH`, `PARENT`, `DEPTH`).
 pub fn builtin_var_names() -> impl Iterator<Item = &'static str> {
     BUILTIN_VARS.iter().copied()
 }
@@ -672,7 +903,7 @@ fn validate_expression(
                 );
                 let tail = if suggestion.is_empty() {
                     format!(
-                        " (known variables: $NAME, $BASENAME, $EXT, $PATH, $PARENT{})",
+                        " (known variables: $NAME, $BASENAME, $EXT, $PATH, $PARENT, $DEPTH{})",
                         if allow_item { ", $item" } else { "" }
                     )
                 } else {
@@ -830,14 +1061,49 @@ pub fn lint_config(config: &ParsedConfig) -> Vec<String> {
         ));
     }
 
+    let mut duplicate_scoped: Vec<(&str, &str)> = rule_cfg
+        .path_rules
+        .iter()
+        .flat_map(|(scope, rules)| {
+            rules.iter().filter_map(move |(key, entry)| {
+                let shadowed_by_shorter_scope =
+                    rule_cfg.path_rules.iter().any(|(other, other_rules)| {
+                        other.as_str() != scope.as_str()
+                            && (other.len(), other.as_str()) < (scope.len(), scope.as_str())
+                            && other_rules.contains_key(key)
+                    });
+                (!shadowed_by_shorter_scope && rule_cfg.global_rules.get(key) == Some(entry))
+                    .then_some((scope.as_str(), key.as_str()))
+            })
+        })
+        .collect();
+    duplicate_scoped.sort_unstable();
+    for (scope, key) in duplicate_scoped {
+        warnings.push(format!(
+            "path scope '{scope}' duplicates the global '{key}' rule and can be removed"
+        ));
+    }
+
     warnings
 }
 
 /// Like [`lint_config`], and additionally checks whether every path scope glob
 /// in `config:` matches at least one existing entry under `root` (respecting
-/// configured `ignore:` rules) so typos like `"src/componets/*"` surface.
+/// configured `ignore:` and `respect-gitignore` rules) so typos like
+/// `"src/componets/*"` surface.
 #[must_use]
 pub fn lint_config_in_dir(config: &ParsedConfig, root: &Path) -> Vec<String> {
+    lint_config_in_dir_with_gitignore(config, root, false)
+}
+
+/// Like [`lint_config_in_dir`], with an explicit `respect_gitignore` override
+/// mirroring the CLI `--respect-gitignore` flag.
+#[must_use]
+pub fn lint_config_in_dir_with_gitignore(
+    config: &ParsedConfig,
+    root: &Path,
+    respect_gitignore: bool,
+) -> Vec<String> {
     let mut warnings = lint_config(config);
     let path_rules = &config.raw.lintp.config.path_rules;
     if path_rules.is_empty() || !root.is_dir() {
@@ -851,6 +1117,8 @@ pub fn lint_config_in_dir(config: &ParsedConfig, root: &Path) -> Vec<String> {
         .iter()
         .filter_map(|raw| glob::Pattern::new(raw).ok().map(|p| (raw.contains('/'), p)))
         .collect();
+    let gitignore = (respect_gitignore || config.raw.lintp.respect_gitignore)
+        .then(|| GitignoreMatcher::new(root));
     let scopes: Vec<(&str, glob::Pattern)> = path_rules
         .keys()
         .filter_map(|s| glob::Pattern::new(s).ok().map(|p| (s.as_str(), p)))
@@ -863,10 +1131,17 @@ pub fn lint_config_in_dir(config: &ParsedConfig, root: &Path) -> Vec<String> {
         .filter_entry(|e| {
             let rel = e.path().strip_prefix(root).unwrap_or(e.path());
             let name = rel.file_name().map(|n| n.to_string_lossy());
-            !ignores.iter().any(|(anchored, pat)| {
+            let ignored_by_config = ignores.iter().any(|(anchored, pat)| {
                 pat.matches_path(rel)
                     || (!anchored && name.as_deref().is_some_and(|n| pat.matches(n)))
-            })
+            });
+            if ignored_by_config {
+                return false;
+            }
+            let is_dir = e.file_type().is_dir() || (e.path_is_symlink() && e.path().is_dir());
+            gitignore
+                .as_ref()
+                .is_none_or(|gi| gi.matched_rule(rel, is_dir, false).is_none())
         })
         .flatten()
     {

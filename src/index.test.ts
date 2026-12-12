@@ -783,6 +783,26 @@ describe("index.ts", () => {
         "LINTP_BINARY points to a missing file: /missing/lintp"
       );
     });
+
+    it("ignores whitespace-only LINTP_BINARY and falls back to the cached binary", async () => {
+      process.env.LINTP_BINARY = "   ";
+      mockPlatform.mockReturnValue("darwin");
+      mockArch.mockReturnValue("arm64");
+      mockHomedir.mockReturnValue("/home/test");
+      mockExistsSync.mockImplementation((p) =>
+        String(p).endsWith("package.json") ? actualFs.existsSync(p) : true
+      );
+
+      const { ensureBinary } = await import("./index");
+      const expected = path.join(
+        "/home/test",
+        ".lintp",
+        "bin",
+        realPackageVersion(),
+        "lintp"
+      );
+      await expect(ensureBinary()).resolves.toBe(expected);
+    });
   });
 
   describe("module exports", () => {
