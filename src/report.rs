@@ -1447,4 +1447,78 @@ mod tests {
             "src/WarnFile.js"
         );
     }
+
+    #[test]
+    fn max_errors_omission_noun_matches_warnings_and_mixed_findings() {
+        let make_finding = |name: &str, severity: Severity| LintResult::Failure {
+            path: PathBuf::from(format!("src/{name}.js")),
+            rule: ".js".to_string(),
+            severity,
+            scope: None,
+            suggestion: None,
+            message: "expected kebab-case".to_string(),
+        };
+        let opts = ReportOptions {
+            max_errors: Some(1),
+            ..ReportOptions::default()
+        };
+
+        let (warn_singular, ok) = render_with(
+            Format::Human,
+            opts,
+            &[
+                make_finding("One", Severity::Warn),
+                make_finding("Two", Severity::Warn),
+            ],
+        );
+        assert!(ok);
+        assert!(
+            warn_singular.contains("… and 1 more warning\n"),
+            "got: {warn_singular}"
+        );
+
+        let (warn_plural, ok) = render_with(
+            Format::Human,
+            opts,
+            &[
+                make_finding("One", Severity::Warn),
+                make_finding("Two", Severity::Warn),
+                make_finding("Three", Severity::Warn),
+            ],
+        );
+        assert!(ok);
+        assert!(
+            warn_plural.contains("… and 2 more warnings\n"),
+            "got: {warn_plural}"
+        );
+
+        let (mixed_singular, ok) = render_with(
+            Format::Human,
+            opts,
+            &[
+                make_finding("One", Severity::Error),
+                make_finding("Two", Severity::Warn),
+            ],
+        );
+        assert!(!ok);
+        assert!(
+            mixed_singular.contains("… and 1 more issue\n"),
+            "got: {mixed_singular}"
+        );
+
+        let (mixed_plural, ok) = render_with(
+            Format::Human,
+            opts,
+            &[
+                make_finding("One", Severity::Error),
+                make_finding("Two", Severity::Warn),
+                make_finding("Three", Severity::Warn),
+            ],
+        );
+        assert!(!ok);
+        assert!(
+            mixed_plural.contains("… and 2 more issues\n"),
+            "got: {mixed_plural}"
+        );
+    }
 }

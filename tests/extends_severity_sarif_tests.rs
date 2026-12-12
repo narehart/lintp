@@ -369,6 +369,23 @@ lintp:
         "with respect-gitignore, generated/* should warn as unmatched: {with_gi:?}"
     );
 
+    // CLI `--check-config --respect-gitignore --format sarif` (non-strict) exits 0 and emits SARIF warnings
+    let sarif_warn = Command::new(bin())
+        .current_dir(root)
+        .args(["--check-config", "--respect-gitignore", "--format", "sarif"])
+        .output()?;
+    assert_eq!(sarif_warn.status.code(), Some(0));
+    let warn_doc: serde_json::Value = serde_json::from_slice(&sarif_warn.stdout)?;
+    assert_eq!(warn_doc["version"], "2.1.0");
+    let warn_results = warn_doc["runs"][0]["results"].as_array().unwrap();
+    assert!(
+        warn_results.len() >= 2,
+        "expected >= 2 SARIF warnings: {warn_doc}"
+    );
+    assert!(warn_results
+        .iter()
+        .all(|r| r["ruleId"] == "config/warning" && r["level"] == "warning"));
+
     // CLI `--check-config --respect-gitignore --format sarif --strict` exits 2 and emits SARIF errors
     let sarif_strict = Command::new(bin())
         .current_dir(root)
@@ -385,7 +402,9 @@ lintp:
     assert_eq!(sarif["version"], "2.1.0");
     let results = sarif["runs"][0]["results"].as_array().unwrap();
     assert!(results.len() >= 2, "expected >= 2 SARIF findings: {sarif}");
-    assert!(results.iter().all(|r| r["level"] == "error"));
+    assert!(results
+        .iter()
+        .all(|r| r["ruleId"] == "config/warning" && r["level"] == "error"));
 
     // Verify no false positive duplicate warning when a shorter intermediate scope overrides global
     let nested_cfg_path = root.join("nested.yml");
