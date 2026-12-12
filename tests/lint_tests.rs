@@ -85,6 +85,7 @@ fn create_test_config() -> Result<ParsedConfig> {
         raw: config,
         parsed_matchers: custom_matchers,
         parsed_rules: HashMap::new(),
+        loaded_files: Vec::new(),
     };
 
     Ok(parsed_config)
@@ -380,6 +381,7 @@ lintp:
         raw: config,
         parsed_matchers: HashMap::new(),
         parsed_rules: HashMap::new(),
+        loaded_files: Vec::new(),
     };
 
     // Root is unreadable-as-non-root (e.g. CI running as root) would make
@@ -464,6 +466,7 @@ lintp:
         raw: config,
         parsed_matchers: HashMap::new(),
         parsed_rules: HashMap::new(),
+        loaded_files: Vec::new(),
     };
 
     let results = run_lint(root, &parsed_config, false)?;
@@ -540,6 +543,7 @@ fn test_lint_error_handling() -> Result<()> {
         lintp::config::RuleEntry {
             rule: "invalid expression syntax".to_string(),
             message: None,
+            severity: lintp::config::Severity::Error,
         },
     );
 
@@ -594,6 +598,7 @@ lintp:
         raw: config,
         parsed_matchers: HashMap::new(),
         parsed_rules: HashMap::new(),
+        loaded_files: Vec::new(),
     };
 
     // Before the longest-suffix fix the winner depended on HashMap iteration
@@ -641,6 +646,7 @@ lintp:
         raw: config,
         parsed_matchers,
         parsed_rules: HashMap::new(),
+        loaded_files: Vec::new(),
     };
 
     let results = run_lint(root, &parsed_config, false)?;
@@ -681,6 +687,7 @@ lintp:
         raw: config,
         parsed_matchers,
         parsed_rules: HashMap::new(),
+        loaded_files: Vec::new(),
     };
 
     let results = run_lint(root, &parsed_config, false)?;
@@ -729,6 +736,7 @@ lintp:
         raw: config,
         parsed_matchers,
         parsed_rules: HashMap::new(),
+        loaded_files: Vec::new(),
     };
 
     let results = run_lint(root, &parsed_config, false)?;
@@ -783,6 +791,7 @@ lintp:
         raw: config,
         parsed_matchers,
         parsed_rules: HashMap::new(),
+        loaded_files: Vec::new(),
     };
 
     let results = run_lint(&probe, &parsed_config, false)?;
@@ -818,6 +827,7 @@ lintp:
         raw: config,
         parsed_matchers: HashMap::new(),
         parsed_rules: HashMap::new(),
+        loaded_files: Vec::new(),
     };
 
     let results = run_lint(root, &parsed_config, false)?;
@@ -875,6 +885,7 @@ lintp:
                 raw: config,
                 parsed_matchers: HashMap::new(),
                 parsed_rules: HashMap::new(),
+                loaded_files: Vec::new(),
             };
 
             let results = run_lint(root, &parsed_config, false)?;

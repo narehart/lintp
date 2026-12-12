@@ -6,9 +6,11 @@
 
 use anyhow::Result;
 use colored::Colorize;
+use lintp::config::Severity;
 use lintp::lint::{FixReport, FixStatus, LintResult, PathExplanation};
 use lintp::util::forward_slashes;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::time::Duration;
 
@@ -21,6 +23,8 @@ pub struct ReportOptions {
     pub max_errors: Option<usize>,
     /// Elapsed wall-clock time of the lint run, displayed when `verbose` is true.
     pub elapsed: Option<Duration>,
+    /// Treat `severity: warn` violations as blocking (return `Ok(false)`).
+    pub deny_warnings: bool,
 }
 
 /// How results are rendered.
@@ -30,8 +34,10 @@ pub enum Format {
     Human,
     /// A single JSON object, for CI annotations and editor integrations
     Json,
-    /// GitHub Actions workflow commands (`::error file=...::...`) for PR diffs
+    /// GitHub Actions workflow commands (`::error`/`::warning`) for PR diffs
     Github,
+    /// SARIF 2.1.0 JSON for GitHub Code Scanning, VS Code, and GitLab
+    Sarif,
 }
 
 /// The whole run, whatever `--verbose` chose to list.
@@ -47,6 +53,7 @@ struct Summary {
     checked: usize,
     passed: usize,
     failed: usize,
+    warnings: usize,
 }
 
 #[derive(Serialize)]
@@ -58,6 +65,7 @@ enum JsonResult<'a> {
     Failure {
         path: String,
         rule: &'a str,
+        severity: Severity,
         #[serde(skip_serializing_if = "Option::is_none")]
         scope: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -81,12 +89,14 @@ impl<'a> From<&'a LintResult> for JsonResult<'a> {
             LintResult::Failure {
                 path,
                 rule,
+                severity,
                 scope,
                 suggestion,
                 message,
             } => Self::Failure {
                 path: slashed_path(path),
                 rule,
+                severity: *severity,
                 scope: scope.as_deref(),
                 suggestion: suggestion.as_deref(),
                 message,
@@ -95,25 +105,171 @@ impl<'a> From<&'a LintResult> for JsonResult<'a> {
     }
 }
 
+/// A single diagnostic rendered into a SARIF 2.1.0 report.
+pub struct SarifFinding<'a> {
+    /// Rule identifier (e.g. `.js`, `.dir`, or `config/warning`).
+    pub rule_id: &'a str,
+    /// Short human description of the rule.
+    pub rule_description: String,
+    /// Severity mapped to SARIF `level` (`error` or `warning`).
+    pub severity: Severity,
+    /// Path relative to the project root, displayed with forward slashes.
+    pub uri: String,
+    /// Human-readable diagnostic message.
+    pub message: String,
+}
+
+/// Write a valid SARIF 2.1.0 JSON document containing `findings` to `out`.
+///
+/// # Errors
+///
+/// Returns an error if serialization or writing to `out` fails.
+pub fn write_sarif_findings<W: Write>(out: &mut W, findings: &[SarifFinding<'_>]) -> Result<()> {
+    let mut rules_map: BTreeMap<&str, &str> = BTreeMap::new();
+    for finding in findings {
+        rules_map
+            .entry(finding.rule_id)
+            .or_insert(finding.rule_description.as_str());
+    }
+
+    let rules: Vec<serde_json::Value> = rules_map
+        .into_iter()
+        .map(|(id, desc)| {
+            serde_json::json!({
+                "id": id,
+                "shortDescription": { "text": desc }
+            })
+        })
+        .collect();
+
+    let results: Vec<serde_json::Value> = findings
+        .iter()
+        .map(|f| {
+            let level = match f.severity {
+                Severity::Error => "error",
+                Severity::Warn => "warning",
+            };
+            serde_json::json!({
+                "ruleId": f.rule_id,
+                "level": level,
+                "message": { "text": f.message },
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": { "uri": f.uri }
+                    }
+                }]
+            })
+        })
+        .collect();
+
+    let doc = serde_json::json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "lintp",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "informationUri": "https://narehart.github.io/lintp/",
+                    "rules": rules,
+                }
+            },
+            "results": results,
+        }]
+    });
+    serde_json::to_writer_pretty(&mut *out, &doc)?;
+    writeln!(out)?;
+    Ok(())
+}
+
+fn write_github_findings<W: Write>(out: &mut W, findings: &[SarifFinding<'_>]) -> Result<()> {
+    for finding in findings {
+        let level = match finding.severity {
+            Severity::Error => "error",
+            Severity::Warn => "warning",
+        };
+        let title = escape_github_value(&format!("lintp ({})", finding.rule_id));
+        let body = escape_github_value(&finding.message);
+        writeln!(out, "::{level} file={},title={title}::{body}", finding.uri)?;
+    }
+    Ok(())
+}
+
+fn sarif_finding_from_result(result: &LintResult) -> Option<SarifFinding<'_>> {
+    match result {
+        LintResult::Success(_) => None,
+        LintResult::Failure {
+            path,
+            rule,
+            severity,
+            message,
+            ..
+        } => Some(SarifFinding {
+            rule_id: rule.as_str(),
+            rule_description: format!("Path naming rule for {rule}"),
+            severity: *severity,
+            uri: display_path(path),
+            message: message.clone(),
+        }),
+    }
+}
+
+fn plural(count: usize, singular: &'static str, plural: &'static str) -> &'static str {
+    if count == 1 {
+        singular
+    } else {
+        plural
+    }
+}
+
+fn write_failure_line<W: Write>(
+    out: &mut W,
+    path: &std::path::Path,
+    rule: &str,
+    severity: Severity,
+    message: &str,
+) -> Result<()> {
+    let icon = match severity {
+        Severity::Error => "✗".red(),
+        Severity::Warn => "⚠".yellow(),
+    };
+    writeln!(
+        out,
+        "{icon} {} {}  {}",
+        display_path(path).cyan(),
+        format!("({rule})").dimmed(),
+        format_failure_message(message),
+    )?;
+    Ok(())
+}
+
 /// Write `results` to `out` and report whether the run passed.
 ///
-/// Failures are always reported; passing paths only when `verbose`, so a
-/// clean run on a large project prints one line rather than one per file.
+/// Failures (both `error` and `warn`) are always reported; passing paths only
+/// when `verbose`, so a clean run on a large project prints one line rather
+/// than one per file. Returns `Ok(true)` when there are zero `error` findings
+/// and either zero `warn` findings or `!opts.deny_warnings`.
 ///
 /// # Errors
 ///
 /// Returns an error if `out` cannot be written to (a closed pipe, say), or if
-/// the JSON report fails to serialize.
+/// the JSON/SARIF report fails to serialize.
 pub fn write_report<W: Write>(
     out: &mut W,
     results: &[LintResult],
     format: Format,
     opts: ReportOptions,
 ) -> Result<bool> {
-    let failed = results
-        .iter()
-        .filter(|r| matches!(r, LintResult::Failure { .. }))
-        .count();
+    let mut failed = 0usize;
+    let mut warnings = 0usize;
+    for result in results {
+        if let LintResult::Failure { severity, .. } = result {
+            match severity {
+                Severity::Error => failed += 1,
+                Severity::Warn => warnings += 1,
+            }
+        }
+    }
 
     // Which paths get listed is one decision, made here, rather than each
     // format re-deriving it and drifting apart.
@@ -124,83 +280,13 @@ pub fn write_report<W: Write>(
 
     let counts = Summary {
         checked: results.len(),
-        passed: results.len() - failed,
+        passed: results.len() - failed - warnings,
         failed,
+        warnings,
     };
 
     match format {
-        Format::Human => {
-            let mut shown_failures = 0usize;
-            let mut printed_any = false;
-            for result in &listed {
-                match result {
-                    LintResult::Success(path) => {
-                        writeln!(out, "{} {}", "✓".green(), display_path(path))?;
-                        printed_any = true;
-                    }
-                    LintResult::Failure {
-                        path,
-                        rule,
-                        message,
-                        ..
-                    } => {
-                        if opts.max_errors.is_some_and(|limit| shown_failures >= limit) {
-                            continue;
-                        }
-                        writeln!(
-                            out,
-                            "{} {} {}  {}",
-                            "✗".red(),
-                            display_path(path).cyan(),
-                            format!("({rule})").dimmed(),
-                            format_failure_message(message),
-                        )?;
-                        shown_failures += 1;
-                        printed_any = true;
-                    }
-                }
-            }
-            let omitted = counts.failed.saturating_sub(shown_failures);
-            if omitted > 0 {
-                writeln!(
-                    out,
-                    "{}",
-                    format!(
-                        "… and {omitted} more failure{}",
-                        if omitted == 1 { "" } else { "s" }
-                    )
-                    .dimmed()
-                )?;
-                printed_any = true;
-            }
-            if printed_any {
-                writeln!(out)?;
-            }
-            let timing = if opts.verbose {
-                opts.elapsed
-                    .map(|d| format!(" in {}", format_duration(d)))
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
-            if counts.checked == 0 {
-                writeln!(out, "{}", "⚠ 0 paths checked".yellow())?;
-            } else if counts.failed == 0 {
-                writeln!(
-                    out,
-                    "{}",
-                    format!("✓ {} checked, 0 failed{timing}", counts.checked).green()
-                )?;
-            } else {
-                writeln!(
-                    out,
-                    "{}",
-                    format!("✗ {} of {} failed{timing}", counts.failed, counts.checked)
-                        .red()
-                        .bold()
-                )?;
-            }
-        }
+        Format::Human => write_human_report(out, &listed, &counts, opts)?,
         Format::Json => {
             let report = JsonReport {
                 summary: counts,
@@ -210,23 +296,127 @@ pub fn write_report<W: Write>(
             serde_json::to_writer_pretty(&mut *out, &report)?;
             writeln!(out)?;
         }
-        Format::Github => write_github_failures(out, results)?,
+        Format::Github | Format::Sarif => {
+            let findings: Vec<SarifFinding<'_>> = results
+                .iter()
+                .filter_map(sarif_finding_from_result)
+                .collect();
+            if format == Format::Github {
+                write_github_findings(out, &findings)?;
+            } else {
+                write_sarif_findings(out, &findings)?;
+            }
+        }
     }
 
-    Ok(failed == 0)
+    Ok(failed == 0 && (!opts.deny_warnings || warnings == 0))
 }
 
-fn write_github_failures<W: Write>(out: &mut W, results: &[LintResult]) -> Result<()> {
-    for result in results {
-        if let LintResult::Failure {
-            path,
-            rule,
-            message,
-            ..
-        } = result
-        {
-            write_github_error(out, path, rule, message)?;
+fn write_human_report<W: Write>(
+    out: &mut W,
+    listed: &[&LintResult],
+    counts: &Summary,
+    opts: ReportOptions,
+) -> Result<()> {
+    let mut shown_findings = 0usize;
+    let mut printed_any = false;
+    for result in listed {
+        match result {
+            LintResult::Success(path) => {
+                writeln!(out, "{} {}", "✓".green(), display_path(path))?;
+                printed_any = true;
+            }
+            LintResult::Failure {
+                path,
+                rule,
+                severity,
+                message,
+                ..
+            } => {
+                if opts.max_errors.is_some_and(|limit| shown_findings >= limit) {
+                    continue;
+                }
+                write_failure_line(out, path, rule, *severity, message)?;
+                shown_findings += 1;
+                printed_any = true;
+            }
         }
+    }
+
+    let total_findings = counts.failed + counts.warnings;
+    let omitted = total_findings.saturating_sub(shown_findings);
+    if omitted > 0 {
+        let noun = match (counts.failed > 0, counts.warnings > 0) {
+            (true, false) => plural(omitted, "failure", "failures"),
+            (false, true) => plural(omitted, "warning", "warnings"),
+            _ => plural(omitted, "issue", "issues"),
+        };
+        writeln!(out, "{}", format!("… and {omitted} more {noun}").dimmed())?;
+        printed_any = true;
+    }
+    if printed_any {
+        writeln!(out)?;
+    }
+    let timing = if opts.verbose {
+        opts.elapsed
+            .map(|d| format!(" in {}", format_duration(d)))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let w_word = plural(counts.warnings, "warning", "warnings");
+    if counts.checked == 0 {
+        writeln!(out, "{}", "⚠ 0 paths checked".yellow())?;
+    } else if counts.failed == 0 && counts.warnings == 0 {
+        writeln!(
+            out,
+            "{}",
+            format!("✓ {} checked, 0 failed{timing}", counts.checked).green()
+        )?;
+    } else if counts.failed == 0 {
+        if opts.deny_warnings {
+            writeln!(
+                out,
+                "{}",
+                format!(
+                    "✗ {} checked, {} {w_word} (denied){timing}",
+                    counts.checked, counts.warnings
+                )
+                .red()
+                .bold()
+            )?;
+        } else {
+            writeln!(
+                out,
+                "{}",
+                format!(
+                    "⚠ {} checked, 0 failed, {} {w_word}{timing}",
+                    counts.checked, counts.warnings
+                )
+                .yellow()
+                .bold()
+            )?;
+        }
+    } else if counts.warnings > 0 {
+        writeln!(
+            out,
+            "{}",
+            format!(
+                "✗ {} of {} failed, {} {w_word}{timing}",
+                counts.failed, counts.checked, counts.warnings
+            )
+            .red()
+            .bold()
+        )?;
+    } else {
+        writeln!(
+            out,
+            "{}",
+            format!("✗ {} of {} failed{timing}", counts.failed, counts.checked)
+                .red()
+                .bold()
+        )?;
     }
     Ok(())
 }
@@ -258,19 +448,6 @@ fn format_failure_message(message: &str) -> String {
         Some(sugg) => format!("{styled_body}{}", sugg.green()),
         None => styled_body,
     }
-}
-
-fn write_github_error<W: Write>(
-    out: &mut W,
-    path: &std::path::Path,
-    rule: &str,
-    message: &str,
-) -> Result<()> {
-    let file = display_path(path);
-    let title = escape_github_value(&format!("lintp ({rule})"));
-    let body = escape_github_value(message);
-    writeln!(out, "::error file={file},title={title}::{body}")?;
-    Ok(())
 }
 
 pub fn escape_github_value(s: &str) -> String {
@@ -332,23 +509,35 @@ fn build_json_explanation(explanation: &PathExplanation) -> JsonExplanation<'_> 
 }
 
 /// Render one or more [`PathExplanation`]s for `lintp --explain <PATH>...` and
-/// return whether every explained path passed (or was ignored).
+/// return whether every explained path passed (or was ignored/non-blocking).
 ///
 /// A single path renders identically to [`write_explanation`] (a single JSON
 /// object in `--format json`); multiple paths render as a JSON array in JSON
-/// mode or separated blocks in human mode.
+/// mode, a single SARIF document in SARIF mode, or separated blocks in human mode.
 pub fn write_explanations<W: Write>(
     out: &mut W,
     explanations: &[PathExplanation],
     format: Format,
+    deny_warnings: bool,
 ) -> Result<bool> {
-    if explanations.len() == 1 {
-        return write_explanation(out, &explanations[0], format);
+    let all_passed = explanations.iter().all(|e| {
+        !e.result
+            .as_ref()
+            .is_some_and(|r| r.is_blocking(deny_warnings))
+    });
+
+    if format == Format::Sarif {
+        let findings: Vec<SarifFinding<'_>> = explanations
+            .iter()
+            .filter_map(|e| e.result.as_ref().and_then(sarif_finding_from_result))
+            .collect();
+        write_sarif_findings(out, &findings)?;
+        return Ok(all_passed);
     }
 
-    let all_passed = explanations
-        .iter()
-        .all(|e| !matches!(e.result, Some(LintResult::Failure { .. })));
+    if explanations.len() == 1 {
+        return write_explanation(out, &explanations[0], format, deny_warnings);
+    }
 
     if format == Format::Json {
         let docs: Vec<JsonExplanation<'_>> =
@@ -362,23 +551,27 @@ pub fn write_explanations<W: Write>(
         if idx > 0 && format == Format::Human {
             writeln!(out)?;
         }
-        write_explanation(out, explanation, format)?;
+        write_explanation(out, explanation, format, deny_warnings)?;
     }
     Ok(all_passed)
 }
 
 /// Render a [`PathExplanation`] for `lintp --explain <PATH>` and return whether
-/// the path passed (or was ignored).
+/// the path passed (or was ignored/non-blocking).
 ///
 /// # Errors
 ///
-/// Returns an error if `out` cannot be written to or if JSON serialization fails.
+/// Returns an error if `out` cannot be written to or if JSON/SARIF serialization fails.
 pub fn write_explanation<W: Write>(
     out: &mut W,
     explanation: &PathExplanation,
     format: Format,
+    deny_warnings: bool,
 ) -> Result<bool> {
-    let passed = !matches!(explanation.result, Some(LintResult::Failure { .. }));
+    let passed = !explanation
+        .result
+        .as_ref()
+        .is_some_and(|r| r.is_blocking(deny_warnings));
 
     if format == Format::Json {
         let doc = build_json_explanation(explanation);
@@ -387,15 +580,17 @@ pub fn write_explanation<W: Write>(
         return Ok(passed);
     }
 
-    if format == Format::Github {
-        if let Some(LintResult::Failure {
-            path,
-            rule,
-            message,
-            ..
-        }) = &explanation.result
-        {
-            write_github_error(out, path, rule, message)?;
+    if matches!(format, Format::Sarif | Format::Github) {
+        let findings: Vec<SarifFinding<'_>> = explanation
+            .result
+            .as_ref()
+            .and_then(sarif_finding_from_result)
+            .into_iter()
+            .collect();
+        if format == Format::Sarif {
+            write_sarif_findings(out, &findings)?;
+        } else {
+            write_github_findings(out, &findings)?;
         }
         return Ok(passed);
     }
@@ -437,7 +632,21 @@ pub fn write_explanation<W: Write>(
                 path_str.cyan()
             )?;
         }
-        Some(LintResult::Failure { .. }) => {
+        Some(LintResult::Failure {
+            severity: Severity::Warn,
+            ..
+        }) => {
+            writeln!(
+                out,
+                "{}  {} {kind_label}",
+                "⚠ warn".yellow().bold(),
+                path_str.cyan()
+            )?;
+        }
+        Some(LintResult::Failure {
+            severity: Severity::Error,
+            ..
+        }) => {
             writeln!(
                 out,
                 "{}  {} {kind_label}",
@@ -515,6 +724,7 @@ struct JsonFixEntry<'a> {
     from: String,
     to: String,
     rule: &'a str,
+    severity: Severity,
     status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<&'a str>,
@@ -563,17 +773,45 @@ impl<'a> JsonFixEntry<'a> {
             from: slashed_path(&entry.from),
             to: slashed_path(&entry.to),
             rule: &entry.rule,
+            severity: entry.severity,
             status,
             error,
         }
     }
 }
 
+fn fix_entry_diagnostic(
+    entry: &lintp::lint::FixEntry,
+    dry_run: bool,
+) -> Option<(Severity, String)> {
+    match &entry.status {
+        FixStatus::Renamed if dry_run => Some((
+            entry.severity,
+            format!("would rename to {}", display_path(&entry.to)),
+        )),
+        FixStatus::Renamed => None,
+        FixStatus::SkippedCollision => Some((
+            entry.severity,
+            format!(
+                "cannot rename to {} (target already exists)",
+                display_path(&entry.to)
+            ),
+        )),
+        FixStatus::Error(err) => Some((Severity::Error, format!("rename failed: {err}"))),
+    }
+}
+
 /// Render the result of `--fix` (or `--fix --dry-run`) and return whether the
-/// workspace has zero remaining violations.
-pub fn write_fix_report<W: Write>(out: &mut W, report: &FixReport, format: Format) -> Result<bool> {
+/// workspace has zero remaining blocking violations.
+pub fn write_fix_report<W: Write>(
+    out: &mut W,
+    report: &FixReport,
+    format: Format,
+    deny_warnings: bool,
+) -> Result<bool> {
     let summary = JsonFixSummary::from_report(report);
     let remaining = summary.remaining(report.dry_run);
+    let is_clean = report.is_clean_with(deny_warnings);
     match format {
         Format::Json => {
             let doc = JsonFixReport {
@@ -589,30 +827,41 @@ pub fn write_fix_report<W: Write>(out: &mut W, report: &FixReport, format: Forma
             serde_json::to_writer_pretty(&mut *out, &doc)?;
             writeln!(out)?;
         }
-        Format::Github => write_fix_github(out, report)?,
-        Format::Human => write_fix_human(out, report, &summary, remaining)?,
+        Format::Github | Format::Sarif => {
+            let findings = collect_fix_findings(report);
+            if format == Format::Github {
+                write_github_findings(out, &findings)?;
+            } else {
+                write_sarif_findings(out, &findings)?;
+            }
+        }
+        Format::Human => write_fix_human(out, report, &summary, remaining, is_clean)?,
     }
-    Ok(remaining == 0)
+    Ok(is_clean)
 }
 
-fn write_fix_github<W: Write>(out: &mut W, report: &FixReport) -> Result<()> {
-    for entry in &report.entries {
-        let msg = match &entry.status {
-            FixStatus::Renamed if report.dry_run => {
-                Some(format!("would rename to {}", display_path(&entry.to)))
-            }
-            FixStatus::Renamed => None,
-            FixStatus::SkippedCollision => Some(format!(
-                "cannot rename to {} (target already exists)",
-                display_path(&entry.to)
-            )),
-            FixStatus::Error(err) => Some(format!("rename failed: {err}")),
-        };
-        if let Some(body) = msg {
-            write_github_error(out, &entry.from, &entry.rule, &body)?;
-        }
-    }
-    write_github_failures(out, &report.unfixable)
+fn collect_fix_findings(report: &FixReport) -> Vec<SarifFinding<'_>> {
+    let mut findings: Vec<SarifFinding<'_>> = report
+        .entries
+        .iter()
+        .filter_map(|entry| {
+            let (severity, message) = fix_entry_diagnostic(entry, report.dry_run)?;
+            Some(SarifFinding {
+                rule_id: entry.rule.as_str(),
+                rule_description: format!("Path naming rule for {}", entry.rule),
+                severity,
+                uri: display_path(&entry.from),
+                message,
+            })
+        })
+        .collect();
+    findings.extend(
+        report
+            .unfixable
+            .iter()
+            .filter_map(sarif_finding_from_result),
+    );
+    findings
 }
 
 fn write_fix_human<W: Write>(
@@ -620,6 +869,7 @@ fn write_fix_human<W: Write>(
     report: &FixReport,
     summary: &JsonFixSummary,
     remaining: usize,
+    is_clean: bool,
 ) -> Result<()> {
     for entry in &report.entries {
         let from = display_path(&entry.from);
@@ -669,18 +919,12 @@ fn write_fix_human<W: Write>(
         if let LintResult::Failure {
             path,
             rule,
+            severity,
             message,
             ..
         } = item
         {
-            writeln!(
-                out,
-                "{} {} {}  {}",
-                "✗".red(),
-                display_path(path).cyan(),
-                format!("({rule})").dimmed(),
-                format_failure_message(message),
-            )?;
+            write_failure_line(out, path, rule, *severity, message)?;
         }
     }
     if !report.entries.is_empty() || !report.unfixable.is_empty() {
@@ -716,6 +960,17 @@ fn write_fix_human<W: Write>(
                 if renamed == 1 { "" } else { "s" }
             )
             .green()
+        )?;
+    } else if is_clean {
+        writeln!(
+            out,
+            "{}",
+            format!(
+                "⚠ Fixed {renamed}, {remaining} warning{} remaining",
+                if remaining == 1 { "" } else { "s" }
+            )
+            .yellow()
+            .bold()
         )?;
     } else {
         writeln!(
@@ -819,6 +1074,7 @@ pub fn write_matchers_list<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::{write_report, Format, ReportOptions};
+    use lintp::config::Severity;
     use lintp::lint::{LintResult, MatcherTrace};
     use std::path::PathBuf;
     use std::time::Duration;
@@ -829,6 +1085,7 @@ mod tests {
             LintResult::Failure {
                 path: PathBuf::from("./src/badFile.js"),
                 rule: ".js".to_string(),
+                severity: Severity::Error,
                 scope: Some("src/*".to_string()),
                 suggestion: Some("bad-file.js".to_string()),
                 message: "expected kebab-case (e.g. bad-file.js)".to_string(),
@@ -843,6 +1100,7 @@ mod tests {
                 verbose,
                 max_errors: None,
                 elapsed: None,
+                deny_warnings: false,
             },
             results,
         )
@@ -862,6 +1120,7 @@ mod tests {
             LintResult::Failure {
                 path: PathBuf::from("src/One.js"),
                 rule: ".js".to_string(),
+                severity: Severity::Error,
                 scope: None,
                 suggestion: Some("one.js".to_string()),
                 message: "expected kebab-case".to_string(),
@@ -869,6 +1128,7 @@ mod tests {
             LintResult::Failure {
                 path: PathBuf::from("src/Two.js"),
                 rule: ".js".to_string(),
+                severity: Severity::Error,
                 scope: None,
                 suggestion: Some("two.js".to_string()),
                 message: "expected kebab-case".to_string(),
@@ -880,6 +1140,7 @@ mod tests {
                 verbose: true,
                 max_errors: Some(1),
                 elapsed: Some(Duration::from_millis(12)),
+                deny_warnings: false,
             },
             &two_fails,
         );
@@ -895,6 +1156,7 @@ mod tests {
                 verbose: true,
                 max_errors: None,
                 elapsed: Some(Duration::from_millis(1250)),
+                deny_warnings: false,
             },
             &[LintResult::Success(PathBuf::from("src/ok.js"))],
         );
@@ -936,7 +1198,7 @@ mod tests {
     }
 
     #[test]
-    fn explanation_renders_human_json_and_github_for_pass_fail_and_ignored() {
+    fn explanation_renders_human_json_github_and_sarif() {
         use super::write_explanation;
         use lintp::lint::PathExplanation;
 
@@ -960,6 +1222,7 @@ mod tests {
             result: Some(LintResult::Failure {
                 path: PathBuf::from("./src/BadFile.js"),
                 rule: ".js".to_string(),
+                severity: Severity::Error,
                 scope: Some("src/*".to_string()),
                 suggestion: Some("bad-file.js".to_string()),
                 message: "expected kebab-case (failed: kebab-case) (e.g. bad-file.js)".to_string(),
@@ -967,7 +1230,7 @@ mod tests {
         };
 
         let mut human_out = Vec::new();
-        let ok = write_explanation(&mut human_out, &failing, Format::Human).unwrap();
+        let ok = write_explanation(&mut human_out, &failing, Format::Human, false).unwrap();
         assert!(!ok);
         let human = String::from_utf8(human_out).unwrap();
         assert!(
@@ -979,7 +1242,7 @@ mod tests {
         assert!(human.contains("$NAME=\"BadFile.js\""), "got: {human}");
 
         let mut gh_out = Vec::new();
-        let ok = write_explanation(&mut gh_out, &failing, Format::Github).unwrap();
+        let ok = write_explanation(&mut gh_out, &failing, Format::Github, false).unwrap();
         assert!(!ok);
         assert!(
             String::from_utf8(gh_out)
@@ -989,7 +1252,7 @@ mod tests {
         );
 
         let mut json_out = Vec::new();
-        let ok = write_explanation(&mut json_out, &failing, Format::Json).unwrap();
+        let ok = write_explanation(&mut json_out, &failing, Format::Json, false).unwrap();
         assert!(!ok);
         let parsed: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
         assert_eq!(parsed["exists"], false);
@@ -997,6 +1260,15 @@ mod tests {
         assert_eq!(parsed["rule_key"], ".js");
         assert_eq!(parsed["suggestion"], "bad-file.js");
         assert_eq!(parsed["result"]["status"], "failure");
+        assert_eq!(parsed["result"]["severity"], "error");
+
+        let mut sarif_out = Vec::new();
+        let ok = write_explanation(&mut sarif_out, &failing, Format::Sarif, false).unwrap();
+        assert!(!ok);
+        let sarif: serde_json::Value = serde_json::from_slice(&sarif_out).unwrap();
+        assert_eq!(sarif["version"], "2.1.0");
+        assert_eq!(sarif["runs"][0]["results"][0]["ruleId"], ".js");
+        assert_eq!(sarif["runs"][0]["results"][0]["level"], "error");
 
         let ignored = PathExplanation {
             path: PathBuf::from("./node_modules/foo.js"),
@@ -1012,7 +1284,7 @@ mod tests {
             result: None,
         };
         let mut ign_out = Vec::new();
-        let ok = write_explanation(&mut ign_out, &ignored, Format::Human).unwrap();
+        let ok = write_explanation(&mut ign_out, &ignored, Format::Human, false).unwrap();
         assert!(ok);
         assert!(String::from_utf8(ign_out).unwrap().contains("ignored"));
     }
@@ -1026,10 +1298,12 @@ mod tests {
         assert_eq!(parsed["summary"]["checked"], 2);
         assert_eq!(parsed["summary"]["passed"], 1);
         assert_eq!(parsed["summary"]["failed"], 1);
+        assert_eq!(parsed["summary"]["warnings"], 0);
 
         let reported = parsed["results"].as_array().expect("an array");
         assert_eq!(reported.len(), 1, "passing paths are omitted: {out}");
         assert_eq!(reported[0]["status"], "failure");
+        assert_eq!(reported[0]["severity"], "error");
         assert_eq!(reported[0]["path"], "./src/badFile.js");
         assert_eq!(reported[0]["rule"], ".js");
         assert_eq!(reported[0]["scope"], "src/*");
@@ -1057,6 +1331,7 @@ mod tests {
         let windows_path = vec![LintResult::Failure {
             path: PathBuf::from(r"src\components\badName.tsx"),
             rule: ".tsx".to_string(),
+            severity: Severity::Error,
             scope: None,
             suggestion: None,
             message: "nope".to_string(),
@@ -1077,6 +1352,7 @@ mod tests {
 
         assert!(success);
         assert_eq!(parsed["summary"]["failed"], 0);
+        assert_eq!(parsed["summary"]["warnings"], 0);
         assert!(parsed["results"].as_array().expect("an array").is_empty());
     }
 
@@ -1087,21 +1363,162 @@ mod tests {
             LintResult::Failure {
                 path: PathBuf::from("./src/badFile.js"),
                 rule: ".js".to_string(),
+                severity: Severity::Error,
                 scope: None,
                 suggestion: None,
                 message: "100% bad\nnext line".to_string(),
+            },
+            LintResult::Failure {
+                path: PathBuf::from("./src/WarnFile.ts"),
+                rule: ".ts".to_string(),
+                severity: Severity::Warn,
+                scope: None,
+                suggestion: None,
+                message: "should be kebab-case".to_string(),
             },
         ];
         let (out, success) = render(Format::Github, false, &results);
         assert!(!success);
         assert_eq!(
             out,
-            "::error file=src/badFile.js,title=lintp (.js)::100%25 bad%0Anext line\n"
+            "::error file=src/badFile.js,title=lintp (.js)::100%25 bad%0Anext line\n\
+             ::warning file=src/WarnFile.ts,title=lintp (.ts)::should be kebab-case\n"
         );
 
         let clean = vec![LintResult::Success(PathBuf::from("./src/good-file.js"))];
         let (clean_out, clean_ok) = render(Format::Github, false, &clean);
         assert!(clean_ok);
         assert!(clean_out.is_empty());
+    }
+
+    #[test]
+    fn warnings_pass_by_default_and_fail_when_denied_across_formats() {
+        let warn_only = vec![
+            LintResult::Success(PathBuf::from("./src/good.js")),
+            LintResult::Failure {
+                path: PathBuf::from("./src/WarnFile.js"),
+                rule: ".js".to_string(),
+                severity: Severity::Warn,
+                scope: None,
+                suggestion: Some("warn-file.js".to_string()),
+                message: "expected kebab-case".to_string(),
+            },
+        ];
+
+        let (human, ok) = render(Format::Human, false, &warn_only);
+        assert!(ok, "warnings alone should pass without --deny-warnings");
+        assert!(human.contains("⚠ src/WarnFile.js (.js)"), "got: {human}");
+        assert!(
+            human.contains("⚠ 2 checked, 0 failed, 1 warning"),
+            "got: {human}"
+        );
+
+        let (denied_human, denied_ok) = render_with(
+            Format::Human,
+            ReportOptions {
+                deny_warnings: true,
+                ..ReportOptions::default()
+            },
+            &warn_only,
+        );
+        assert!(!denied_ok, "--deny-warnings must fail on warnings");
+        assert!(
+            denied_human.contains("✗ 2 checked, 1 warning (denied)"),
+            "got: {denied_human}"
+        );
+
+        let (sarif_str, sarif_ok) = render(Format::Sarif, false, &warn_only);
+        assert!(sarif_ok);
+        let sarif: serde_json::Value = serde_json::from_str(&sarif_str).expect("valid sarif");
+        assert_eq!(sarif["version"], "2.1.0");
+        assert_eq!(sarif["runs"][0]["tool"]["driver"]["name"], "lintp");
+        assert_eq!(
+            sarif["runs"][0]["tool"]["driver"]["rules"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(sarif["runs"][0]["results"][0]["ruleId"], ".js");
+        assert_eq!(sarif["runs"][0]["results"][0]["level"], "warning");
+        assert_eq!(
+            sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]
+                ["uri"],
+            "src/WarnFile.js"
+        );
+    }
+
+    #[test]
+    fn max_errors_omission_noun_matches_warnings_and_mixed_findings() {
+        let make_finding = |name: &str, severity: Severity| LintResult::Failure {
+            path: PathBuf::from(format!("src/{name}.js")),
+            rule: ".js".to_string(),
+            severity,
+            scope: None,
+            suggestion: None,
+            message: "expected kebab-case".to_string(),
+        };
+        let opts = ReportOptions {
+            max_errors: Some(1),
+            ..ReportOptions::default()
+        };
+
+        let (warn_singular, ok) = render_with(
+            Format::Human,
+            opts,
+            &[
+                make_finding("One", Severity::Warn),
+                make_finding("Two", Severity::Warn),
+            ],
+        );
+        assert!(ok);
+        assert!(
+            warn_singular.contains("… and 1 more warning\n"),
+            "got: {warn_singular}"
+        );
+
+        let (warn_plural, ok) = render_with(
+            Format::Human,
+            opts,
+            &[
+                make_finding("One", Severity::Warn),
+                make_finding("Two", Severity::Warn),
+                make_finding("Three", Severity::Warn),
+            ],
+        );
+        assert!(ok);
+        assert!(
+            warn_plural.contains("… and 2 more warnings\n"),
+            "got: {warn_plural}"
+        );
+
+        let (mixed_singular, ok) = render_with(
+            Format::Human,
+            opts,
+            &[
+                make_finding("One", Severity::Error),
+                make_finding("Two", Severity::Warn),
+            ],
+        );
+        assert!(!ok);
+        assert!(
+            mixed_singular.contains("… and 1 more issue\n"),
+            "got: {mixed_singular}"
+        );
+
+        let (mixed_plural, ok) = render_with(
+            Format::Human,
+            opts,
+            &[
+                make_finding("One", Severity::Error),
+                make_finding("Two", Severity::Warn),
+                make_finding("Three", Severity::Warn),
+            ],
+        );
+        assert!(!ok);
+        assert!(
+            mixed_plural.contains("… and 2 more issues\n"),
+            "got: {mixed_plural}"
+        );
     }
 }

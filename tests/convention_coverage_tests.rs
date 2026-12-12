@@ -20,6 +20,7 @@ fn load(yaml: &str) -> Result<ParsedConfig> {
         raw: config,
         parsed_matchers,
         parsed_rules: HashMap::new(),
+        loaded_files: Vec::new(),
     })
 }
 

@@ -299,6 +299,7 @@ pub(crate) enum EvalVars<'a> {
         parent: Option<&'a str>,
         ext: &'a str,
         basename: &'a str,
+        depth: i64,
     },
     Map(&'a HashMap<String, Value>),
 }
@@ -312,12 +313,14 @@ impl EvalVars<'_> {
                 parent,
                 ext,
                 basename,
+                depth,
             } => match name {
                 "NAME" => Some(Value::String((*file_name).to_string())),
                 "PATH" => Some(Value::String((*path).to_string())),
                 "PARENT" => parent.map(|p| Value::String(p.to_string())),
                 "EXT" => Some(Value::String((*ext).to_string())),
                 "BASENAME" => Some(Value::String((*basename).to_string())),
+                "DEPTH" => Some(Value::Integer(*depth)),
                 _ => None,
             },
             Self::Map(map) => map.get(name).cloned(),
