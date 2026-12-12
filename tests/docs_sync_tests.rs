@@ -130,11 +130,37 @@ fn docs_cover_all_builtin_matchers_variables_and_functions() {
     }
 }
 
+/// Stub out any relative `extends:` files referenced by a standalone doc snippet
+/// so `load_config` can validate the snippet's own rules, matchers, and schema.
+fn stub_doc_extends(cfg_dir: &Path, yaml: &str) -> Result<()> {
+    let Ok(val) = serde_norway::from_str::<serde_norway::Value>(yaml) else {
+        return Ok(());
+    };
+    let Some(ext) = val.get("lintp").and_then(|l| l.get("extends")) else {
+        return Ok(());
+    };
+    let paths: Vec<&str> = match ext {
+        serde_norway::Value::String(s) => vec![s.as_str()],
+        serde_norway::Value::Sequence(seq) => seq.iter().filter_map(|v| v.as_str()).collect(),
+        _ => Vec::new(),
+    };
+    for rel in paths {
+        let target = cfg_dir.join(rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&target, "lintp:\n  config: {}\n")?;
+    }
+    Ok(())
+}
+
 /// Every full `lintp:` YAML config block in README.md and docs/*.md must parse
 /// and pass static config validation via `load_config`.
 #[test]
 fn all_documented_lintp_yaml_configs_are_valid() -> Result<()> {
     let temp = tempfile::tempdir()?;
+    let nested_dir = temp.path().join("a/b/c");
+    std::fs::create_dir_all(&nested_dir)?;
     let mut checked = 0usize;
 
     for rel in [
@@ -151,12 +177,13 @@ fn all_documented_lintp_yaml_configs_are_valid() -> Result<()> {
             }
             // Partial snippets showing only `custom-matchers:` still get their
             // matcher DSL expressions validated by supplying an empty `config:`.
-            let full_yaml = if yaml.contains("\n  config:") {
+            let full_yaml = if yaml.contains("\n  config:") || yaml.contains("\n  extends:") {
                 yaml.clone()
             } else {
                 format!("{yaml}  config: {{}}\n")
             };
-            let cfg_path = temp.path().join(format!("doc_{checked}.yml"));
+            stub_doc_extends(&nested_dir, &full_yaml)?;
+            let cfg_path = nested_dir.join(format!("doc_{checked}.yml"));
             std::fs::write(&cfg_path, &full_yaml)?;
             if let Err(err) = load_config(&cfg_path) {
                 panic!("Invalid lintp YAML example in {rel}:{line}:\n{err}\n---\n{yaml}");
@@ -182,7 +209,13 @@ fn json_schema_matches_supported_config_keys() -> Result<()> {
     let lintp_props = schema["properties"]["lintp"]["properties"]
         .as_object()
         .expect("schema.properties.lintp.properties object");
-    for key in ["custom-matchers", "config", "ignore", "respect-gitignore"] {
+    for key in [
+        "extends",
+        "custom-matchers",
+        "config",
+        "ignore",
+        "respect-gitignore",
+    ] {
         assert!(
             lintp_props.contains_key(key),
             "docs/lintp.schema.json is missing lintp.{key}"
@@ -190,7 +223,7 @@ fn json_schema_matches_supported_config_keys() -> Result<()> {
     }
 
     let rule_obj = &schema["definitions"]["ruleValue"]["oneOf"][1]["properties"];
-    for key in ["rule", "message"] {
+    for key in ["rule", "message", "severity"] {
         assert!(
             rule_obj.get(key).is_some(),
             "docs/lintp.schema.json ruleValue is missing `{key}`"
@@ -246,7 +279,9 @@ fn readme_cli_output_and_exit_codes_match_binary() -> Result<()> {
     assert!(parsed["summary"]["checked"].is_number());
     assert!(parsed["summary"]["passed"].is_number());
     assert!(parsed["summary"]["failed"].is_number());
+    assert!(parsed["summary"]["warnings"].is_number());
     assert_eq!(parsed["results"][0]["status"], "failure");
+    assert_eq!(parsed["results"][0]["severity"], "error");
     assert_eq!(parsed["results"][0]["rule"], ".js");
     assert!(parsed["results"][0]["message"]
         .as_str()

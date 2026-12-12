@@ -58,7 +58,7 @@ fn rejects_an_unknown_option_inside_a_rule_entry() {
         load_err("lintp:\n  config:\n    .js:\n      rule: \"true\"\n      colour: \"red\"\n");
     assert!(err.contains("Unknown option 'colour'"), "got: {err}");
     assert!(
-        err.contains("'rule' or 'message'"),
+        err.contains("'rule', 'message', or 'severity'"),
         "the message should list what is accepted, got: {err}"
     );
 }

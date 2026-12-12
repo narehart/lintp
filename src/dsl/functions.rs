@@ -338,6 +338,16 @@ pub(crate) fn call_function_impl(
                 _ => None,
             },
         ),
+        "lower" | "upper" => {
+            expect_args(name, args, 1)?;
+            let s = string_arg(args, 0, &format!("{name}() argument must be a string"))?;
+            let transformed = if name == "lower" {
+                s.to_lowercase()
+            } else {
+                s.to_uppercase()
+            };
+            Ok(Value::String(transformed))
+        }
         "exists" => exists_function(args, context),
         // siblings/children/find differ only in the directory they glob from
         "siblings" | "children" | "find" => {

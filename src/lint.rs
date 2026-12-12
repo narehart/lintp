@@ -1,24 +1,25 @@
 use anyhow::{Context as ErrorContext, Result};
 use glob::Pattern;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-use crate::config::{ParsedConfig, RuleEntry};
+use crate::config::{ParsedConfig, RuleEntry, Severity};
 use crate::dsl::ast::{BinaryOperator, Expression};
 use crate::dsl::evaluator::{
     builtin_matcher, evaluate_impl, suggest_case_rename, DirCache, EvalContext, EvalVars, FsCache,
     GlobCache, RegexCache, Value,
 };
 use crate::dsl::parser::parse_expression;
+use crate::gitignore::GitignoreMatcher;
 use crate::util::forward_slashes_cow;
 
 /// Outcome of checking a single file or directory against its applicable
 /// rule.
 #[must_use]
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum LintResult {
     /// The path matched its applicable rule (or no rule applied to it).
     Success(PathBuf),
@@ -31,10 +32,98 @@ pub enum LintResult {
         /// The rule key that was applied (`.ts`, `.dir`, `.*`), or `"io"`
         /// when the path could not be read at all.
         rule: String,
+        /// The matching path-scope glob from `config:` (e.g. `"src/*"`), or
+        /// `None` when a global rule applied.
+        scope: Option<String>,
+        /// Concrete rename suggestion when a built-in case matcher failed
+        /// (e.g. `"bad-file.js"`), or `None` when no automatic rename applies.
+        suggestion: Option<String>,
+        /// Whether this violation is an error or a warning (`severity: warn`).
+        severity: Severity,
         /// The configured message, or the rule expression, plus the
         /// `(failed: ...)` breakdown when the rule is a chain of `&&`.
         message: String,
     },
+}
+
+impl LintResult {
+    /// Returns `true` if this result should fail the lint run under the given
+    /// `deny_warnings` policy.
+    #[must_use]
+    pub fn is_blocking(&self, deny_warnings: bool) -> bool {
+        matches!(
+            self,
+            Self::Failure { severity, .. } if *severity == Severity::Error || deny_warnings
+        )
+    }
+}
+
+/// Outcome of attempting to auto-fix a single failing path with `--fix`.
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FixStatus {
+    /// The file or directory was renamed (or would be under `--dry-run`).
+    Renamed,
+    /// Skipped because the destination path already exists or collides with
+    /// another planned rename.
+    SkippedCollision,
+    /// Skipped because renaming failed on the filesystem.
+    Error(String),
+}
+
+/// Record of one planned or executed rename from [`apply_fixes`].
+#[must_use]
+#[derive(Debug, Clone)]
+pub struct FixEntry {
+    /// Original path before renaming.
+    pub from: PathBuf,
+    /// Destination path after renaming.
+    pub to: PathBuf,
+    /// Rule key that triggered the rename.
+    pub rule: String,
+    /// Severity of the rule that triggered the rename.
+    pub severity: Severity,
+    /// Whether the rename succeeded (or would succeed), collided, or errored.
+    pub status: FixStatus,
+}
+
+/// Summary of a `--fix` (or `--fix --dry-run`) pass over lint results.
+#[must_use]
+#[derive(Debug)]
+pub struct FixReport {
+    /// `true` when renames were previewed without modifying the filesystem.
+    pub dry_run: bool,
+    /// Every fixable violation that was renamed, previewed, skipped, or errored.
+    pub entries: Vec<FixEntry>,
+    /// Remaining failures that had no automatic rename suggestion.
+    pub unfixable: Vec<LintResult>,
+}
+
+impl FixReport {
+    /// Returns `true` when no blocking violations remain on disk (including a
+    /// `--dry-run` that found nothing blocking to rename or fix).
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.is_clean_with(false)
+    }
+
+    /// Like [`FixReport::is_clean`], optionally treating `severity: warn`
+    /// violations as blocking when `deny_warnings` is `true`.
+    #[must_use]
+    pub fn is_clean_with(&self, deny_warnings: bool) -> bool {
+        let blocking_entry = |entry: &FixEntry| {
+            let unfixed = self.dry_run || entry.status != FixStatus::Renamed;
+            unfixed
+                && (entry.severity == Severity::Error
+                    || deny_warnings
+                    || matches!(entry.status, FixStatus::Error(_)))
+        };
+        !self.entries.iter().any(blocking_entry)
+            && !self
+                .unfixable
+                .iter()
+                .any(|item| item.is_blocking(deny_warnings))
+    }
 }
 
 /// Evaluated status of a named custom matcher referenced by a rule,
@@ -69,7 +158,7 @@ pub struct PathExplanation {
     pub rule_key: Option<String>,
     /// The raw DSL rule expression, if a rule applied.
     pub rule_expr: Option<String>,
-    /// Built-in variable values visible to the rule (`NAME`, `BASENAME`, `EXT`, `PATH`, `PARENT`).
+    /// Built-in variable values visible to the rule (`NAME`, `BASENAME`, `EXT`, `PATH`, `PARENT`, `DEPTH`).
     pub variables: Vec<(&'static str, String)>,
     /// Evaluated custom matchers referenced by the winning rule.
     pub matcher_traces: Vec<MatcherTrace>,
@@ -89,6 +178,7 @@ struct IgnoreRule {
 /// Compiled ignore and path-scope patterns prepared once per run.
 struct CompiledMatchers<'a> {
     ignore: Vec<IgnoreRule>,
+    gitignore: Option<GitignoreMatcher>,
     path_rules: Vec<(Pattern, &'a HashMap<String, RuleEntry>)>,
 }
 
@@ -97,7 +187,7 @@ impl<'a> CompiledMatchers<'a> {
         config: &'a ParsedConfig,
         gitignore_root: Option<&Path>,
     ) -> std::result::Result<Self, crate::Error> {
-        let mut ignore = config
+        let ignore = config
             .raw
             .lintp
             .ignore
@@ -116,9 +206,7 @@ impl<'a> CompiledMatchers<'a> {
             })
             .collect::<std::result::Result<Vec<IgnoreRule>, crate::Error>>()?;
 
-        if let Some(root) = gitignore_root {
-            load_gitignore_rules(root, &mut ignore);
-        }
+        let gitignore = gitignore_root.map(GitignoreMatcher::new);
 
         let mut path_rules: Vec<(Pattern, &HashMap<String, RuleEntry>)> = config
             .raw
@@ -144,37 +232,25 @@ impl<'a> CompiledMatchers<'a> {
             (a.as_str().len(), a.as_str()).cmp(&(b.as_str().len(), b.as_str()))
         });
 
-        Ok(Self { ignore, path_rules })
+        Ok(Self {
+            ignore,
+            gitignore,
+            path_rules,
+        })
     }
-}
 
-/// Parse `<root>/.gitignore` into [`IgnoreRule`] entries when `respect-gitignore`
-/// is enabled. Comments, blank lines, negation lines (`!`), and patterns that
-/// don't compile as simple globs are skipped quietly.
-fn load_gitignore_rules(root: &Path, out: &mut Vec<IgnoreRule>) {
-    let Ok(contents) = std::fs::read_to_string(root.join(".gitignore")) else {
-        return;
-    };
-
-    for line in contents.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
-            continue;
+    fn first_matching_ignore(
+        &self,
+        rel_path: &Path,
+        is_dir: bool,
+        check_ancestors: bool,
+    ) -> Option<String> {
+        if let Some(pat) = first_matching_ignore(rel_path, &self.ignore, check_ancestors) {
+            return Some(pat.as_str().to_string());
         }
-        let anchored_root = trimmed.starts_with('/');
-        let cleaned = trimmed
-            .trim_start_matches("./")
-            .trim_start_matches('/')
-            .trim_end_matches('/');
-        if cleaned.is_empty() {
-            continue;
-        }
-        if let Ok(pattern) = Pattern::new(cleaned) {
-            out.push(IgnoreRule {
-                anchored: anchored_root || cleaned.contains('/'),
-                pattern,
-            });
-        }
+        self.gitignore
+            .as_ref()
+            .and_then(|gi| gi.matched_rule(rel_path, is_dir, check_ancestors))
     }
 }
 
@@ -245,7 +321,39 @@ pub fn run_lint(
         dir
     };
 
-    run_lint_internal(root, &[dir.to_path_buf()], config, false, verbose)
+    run_lint_with_options(
+        root,
+        &[dir.to_path_buf()],
+        config,
+        LintOptions {
+            respect_gitignore: false,
+            recurse_dirs: true,
+            verbose,
+        },
+    )
+}
+
+/// Options controlling how [`run_lint_with_options`] walks and filters targets.
+#[derive(Copy, Clone, Debug)]
+pub struct LintOptions {
+    /// Also apply `.gitignore` files and `.git/info/exclude`.
+    pub respect_gitignore: bool,
+    /// When `true`, directory targets are walked recursively; when `false`,
+    /// directory targets are checked directly against `.dir` rules without
+    /// descending into their children.
+    pub recurse_dirs: bool,
+    /// Print each checked path to stdout as it is visited.
+    pub verbose: bool,
+}
+
+impl Default for LintOptions {
+    fn default() -> Self {
+        Self {
+            respect_gitignore: false,
+            recurse_dirs: true,
+            verbose: false,
+        }
+    }
 }
 
 /// Lint one or more files or directories (`targets`) anchored at project `root`
@@ -253,7 +361,8 @@ pub fn run_lint(
 /// `root` even when linting individual files (e.g. from `lint-staged`).
 ///
 /// When `respect_gitignore` or `config.raw.lintp.respect_gitignore` is true,
-/// patterns from `<root>/.gitignore` are applied alongside `ignore:`.
+/// patterns from `.gitignore` files (including nested `.gitignore` and
+/// `.git/info/exclude`) are applied alongside `ignore:`.
 ///
 /// # Errors
 ///
@@ -264,26 +373,65 @@ pub fn run_lint_paths(
     config: &ParsedConfig,
     respect_gitignore: bool,
 ) -> std::result::Result<Vec<LintResult>, crate::Error> {
-    run_lint_internal(root, targets, config, respect_gitignore, false)
+    run_lint_with_options(
+        root,
+        targets,
+        config,
+        LintOptions {
+            respect_gitignore,
+            ..LintOptions::default()
+        },
+    )
 }
 
-fn run_lint_internal(
+/// Lint `targets` anchored at project `root` with explicit [`LintOptions`]
+/// (e.g. `recurse_dirs: false` for `--staged` / `--diff` so changed files and
+/// their ancestor directories are checked without walking untouched siblings).
+///
+/// # Errors
+///
+/// Same error conditions as [`run_lint`].
+pub fn run_lint_with_options(
     root: &Path,
     targets: &[PathBuf],
     config: &ParsedConfig,
-    respect_gitignore: bool,
-    verbose: bool,
+    options: LintOptions,
 ) -> std::result::Result<Vec<LintResult>, crate::Error> {
-    let gitignore_root = (respect_gitignore || config.raw.lintp.respect_gitignore).then_some(root);
+    let gitignore_root =
+        (options.respect_gitignore || config.raw.lintp.respect_gitignore).then_some(root);
     let compiled = CompiledMatchers::compile(config, gitignore_root)?;
     let mut caches = LintCaches::new(&config.parsed_rules);
     let mut results = Vec::new();
+    let verbose = options.verbose;
+    let recurse_dirs = options.recurse_dirs;
 
     for target in targets {
-        if std::fs::metadata(target).is_ok_and(|meta| meta.is_file()) {
+        let is_dir = match std::fs::symlink_metadata(target) {
+            Ok(link_meta) if link_meta.file_type().is_symlink() => {
+                // Follow live symlink targets to classify symlinked directories
+                // under `.dir`, while treating dangling symlinks as files.
+                std::fs::metadata(target).is_ok_and(|meta| meta.is_dir())
+            }
+            Ok(meta) => meta.is_dir(),
+            Err(e) => {
+                results.push(LintResult::Failure {
+                    path: target.clone(),
+                    rule: "io".to_string(),
+                    scope: None,
+                    suggestion: None,
+                    severity: Severity::Error,
+                    message: format!("Could not read: {e}"),
+                });
+                continue;
+            }
+        };
+        if !recurse_dirs || !is_dir {
             let name = path_file_name(target)?;
             let rel_path = compute_rel_path(root, target);
-            if first_matching_ignore(&rel_path, &compiled.ignore, true).is_some() {
+            if compiled
+                .first_matching_ignore(&rel_path, is_dir, true)
+                .is_some()
+            {
                 continue;
             }
             if verbose {
@@ -295,7 +443,7 @@ fn run_lint_internal(
                 &eval_path,
                 &rel_path,
                 &name,
-                false,
+                is_dir,
                 root,
                 config,
                 &compiled.path_rules,
@@ -319,7 +467,11 @@ fn run_lint_internal(
             .into_iter()
             .filter_entry(|e| {
                 let rel = compute_rel_path(walk_anchor, e.path());
-                first_matching_ignore(&rel, &compiled.ignore, false).is_none()
+                let entry_is_dir =
+                    e.file_type().is_dir() || (e.path_is_symlink() && e.path().is_dir());
+                compiled
+                    .first_matching_ignore(&rel, entry_is_dir, false)
+                    .is_none()
             })
         {
             let entry = match entry {
@@ -329,6 +481,9 @@ fn run_lint_internal(
                     results.push(LintResult::Failure {
                         path,
                         rule: "io".to_string(),
+                        scope: None,
+                        suggestion: None,
+                        severity: Severity::Error,
                         message: format!("Could not read: {e}"),
                     });
                     continue;
@@ -342,7 +497,7 @@ fn run_lint_internal(
             }
 
             let name = path_file_name(path)?;
-            let is_dir =
+            let entry_is_dir =
                 entry.file_type().is_dir() || (entry.path_is_symlink() && entry.path().is_dir());
             let eval_path = normalize_eval_path(path, &rel_path);
 
@@ -351,7 +506,7 @@ fn run_lint_internal(
                 &eval_path,
                 &rel_path,
                 &name,
-                is_dir,
+                entry_is_dir,
                 walk_anchor,
                 config,
                 &compiled.path_rules,
@@ -403,10 +558,9 @@ pub fn explain_path_with_gitignore(
     let exists = target.exists();
     let is_dir = target.is_dir();
 
-    let ignored_by =
-        first_matching_ignore(&rel_path, &compiled.ignore, true).map(|p| p.as_str().to_string());
+    let ignored_by = compiled.first_matching_ignore(&rel_path, is_dir, true);
 
-    let extracted = ExtractedVars::from_path(&eval_path);
+    let extracted = ExtractedVars::from_path(&eval_path, &rel_path);
     let variables = vec![
         ("NAME", name.to_string()),
         ("BASENAME", extracted.basename.to_string()),
@@ -416,6 +570,7 @@ pub fn explain_path_with_gitignore(
             "PARENT",
             extracted.parent.as_deref().unwrap_or("").to_string(),
         ),
+        ("DEPTH", extracted.depth.to_string()),
     ];
 
     if ignored_by.is_some() {
@@ -447,12 +602,15 @@ pub fn explain_path_with_gitignore(
             let (eval_result, suggestion, traces) = evaluate_rule_entry(
                 target,
                 &eval_path,
+                &rel_path,
                 &name,
                 is_dir,
                 root,
+                scope,
                 key,
                 entry,
                 config,
+                &compiled.path_rules,
                 true,
                 &mut caches,
             )
@@ -507,10 +665,28 @@ fn path_is_within(root: &Path, candidate: &Path) -> bool {
     if candidate.strip_prefix(root).is_ok() {
         return true;
     }
-    if let (Ok(abs_root), Ok(abs_cand)) = (root.canonicalize(), candidate.canonicalize()) {
+    if let (Ok(abs_root), Ok(abs_cand)) =
+        (root.canonicalize(), canonicalize_preserving_leaf(candidate))
+    {
         return abs_cand.strip_prefix(&abs_root).is_ok();
     }
     false
+}
+
+/// Canonicalize `path`'s parent directory while keeping its own final
+/// component intact so symlinks are never dereferenced to their target's name.
+fn canonicalize_preserving_leaf(path: &Path) -> std::io::Result<PathBuf> {
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let parent_dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        return parent_dir
+            .canonicalize()
+            .map(|abs_parent| abs_parent.join(name));
+    }
+    path.canonicalize()
 }
 
 /// Compute `path` relative to `root` without a leading `./`, falling back to
@@ -520,7 +696,8 @@ fn compute_rel_path(root: &Path, path: &Path) -> PathBuf {
     if let Ok(rel) = path.strip_prefix(root) {
         return rel.to_path_buf();
     }
-    if let (Ok(abs_root), Ok(abs_path)) = (root.canonicalize(), path.canonicalize()) {
+    if let (Ok(abs_root), Ok(abs_path)) = (root.canonicalize(), canonicalize_preserving_leaf(path))
+    {
         if let Ok(rel) = abs_path.strip_prefix(&abs_root) {
             return rel.to_path_buf();
         }
@@ -635,7 +812,7 @@ fn check_single_path(
     path_rule_patterns: &[(Pattern, &HashMap<String, RuleEntry>)],
     caches: &mut LintCaches,
 ) -> std::result::Result<LintResult, crate::Error> {
-    let Some((_, rule_key, entry)) = find_matching_rule(
+    let Some((scope, rule_key, entry)) = find_matching_rule(
         rel_path,
         name,
         is_dir,
@@ -646,7 +823,19 @@ fn check_single_path(
     };
 
     evaluate_rule_entry(
-        path, eval_path, name, is_dir, root_dir, rule_key, entry, config, false, caches,
+        path,
+        eval_path,
+        rel_path,
+        name,
+        is_dir,
+        root_dir,
+        scope,
+        rule_key,
+        entry,
+        config,
+        path_rule_patterns,
+        false,
+        caches,
     )
     .map(|(result, _, _)| result)
     .map_err(|e| crate::Error::Dsl(format!("{e:#}")))
@@ -659,10 +848,21 @@ struct ExtractedVars<'a> {
     parent: Option<Cow<'a, str>>,
     ext: Cow<'a, str>,
     basename: Cow<'a, str>,
+    depth: i64,
+}
+
+/// Directory nesting depth relative to the linted root:
+/// root entries (`README.md`, `src`) have depth `0`, `src/main.rs` has depth `1`, etc.
+fn compute_path_depth(rel_path: &Path) -> i64 {
+    let normal_count = rel_path
+        .components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .count();
+    i64::try_from(normal_count.saturating_sub(1)).unwrap_or(i64::MAX)
 }
 
 impl<'a> ExtractedVars<'a> {
-    fn from_path(path: &'a Path) -> Self {
+    fn from_path(path: &'a Path, rel_path: &Path) -> Self {
         let path_str = match path.to_str() {
             Some(s) => forward_slashes_cow(s),
             None => Cow::Owned(crate::util::forward_slashes(&path.display().to_string())),
@@ -677,41 +877,36 @@ impl<'a> ExtractedVars<'a> {
         let basename = path
             .file_stem()
             .map_or(Cow::Borrowed(""), |s| s.to_string_lossy());
+        let depth = compute_path_depth(rel_path);
 
         Self {
             path: path_str,
             parent,
             ext,
             basename,
+            depth,
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn evaluate_rule_entry(
-    path: &Path,
-    eval_path: &Path,
-    name: &str,
+fn build_eval_context<'a>(
+    name: &'a str,
+    extracted: &'a ExtractedVars<'a>,
+    path: &'a Path,
     is_dir: bool,
-    root_dir: &Path,
-    rule_key: &str,
-    entry: &RuleEntry,
-    config: &ParsedConfig,
-    collect_traces: bool,
-    caches: &mut LintCaches,
-) -> Result<(LintResult, Option<String>, Vec<MatcherTrace>)> {
-    let extracted = ExtractedVars::from_path(eval_path);
-    let rule_str = &entry.rule;
-    caches.ensure_rule_parsed(rule_str)?;
-    let rule_expr = caches.get_rule_expr(rule_str);
-
-    let context = EvalContext {
+    root_dir: &'a Path,
+    config: &'a ParsedConfig,
+    caches: &'a LintCaches<'a>,
+) -> EvalContext<'a> {
+    EvalContext {
         vars: EvalVars::File {
             name,
             path: &extracted.path,
             parent: extracted.parent.as_deref(),
             ext: &extracted.ext,
             basename: &extracted.basename,
+            depth: extracted.depth,
         },
         path,
         is_dir: Some(is_dir),
@@ -722,7 +917,30 @@ fn evaluate_rule_entry(
         dir_cache: Some(&caches.dirs),
         regex_cache: Some(&caches.regex),
         glob_cache: Some(&caches.globs),
-    };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_rule_entry(
+    path: &Path,
+    eval_path: &Path,
+    rel_path: &Path,
+    name: &str,
+    is_dir: bool,
+    root_dir: &Path,
+    scope: Option<&str>,
+    rule_key: &str,
+    entry: &RuleEntry,
+    config: &ParsedConfig,
+    path_rule_patterns: &[(Pattern, &HashMap<String, RuleEntry>)],
+    collect_traces: bool,
+    caches: &mut LintCaches,
+) -> Result<(LintResult, Option<String>, Vec<MatcherTrace>)> {
+    let extracted = ExtractedVars::from_path(eval_path, rel_path);
+    let rule_str = &entry.rule;
+    caches.ensure_rule_parsed(rule_str)?;
+    let rule_expr = caches.get_rule_expr(rule_str);
+    let context = build_eval_context(name, &extracted, path, is_dir, root_dir, config, caches);
 
     let value = evaluate_impl(rule_expr, &context)
         .with_context(|| format!("Error evaluating rule '{rule_key}' on '{}'", path.display()))?;
@@ -744,13 +962,26 @@ fn evaluate_rule_entry(
             if let Some(failed) = format_failed_conjuncts(&failed_exprs) {
                 let _ = write!(message, " (failed: {failed})");
             }
-            let suggestion = suggest_rename_for_failure(
+            let raw_candidates = collect_rename_candidates(
                 rule_expr,
                 &failed_exprs,
                 &extracted.basename,
                 &extracted.ext,
                 is_dir,
             );
+            let suggestion = raw_candidates.into_iter().find(|candidate| {
+                candidate_satisfies_config(
+                    path,
+                    eval_path,
+                    rel_path,
+                    candidate,
+                    is_dir,
+                    root_dir,
+                    config,
+                    path_rule_patterns,
+                    caches,
+                )
+            });
             if let Some(ref suggested) = suggestion {
                 let _ = write!(message, " (e.g. {suggested})");
             }
@@ -758,6 +989,9 @@ fn evaluate_rule_entry(
                 LintResult::Failure {
                     path: path.to_path_buf(),
                     rule: rule_key.to_string(),
+                    scope: scope.map(ToString::to_string),
+                    suggestion: suggestion.clone(),
+                    severity: entry.severity,
                     message,
                 },
                 suggestion,
@@ -768,6 +1002,9 @@ fn evaluate_rule_entry(
             LintResult::Failure {
                 path: path.to_path_buf(),
                 rule: rule_key.to_string(),
+                scope: scope.map(ToString::to_string),
+                suggestion: None,
+                severity: Severity::Error,
                 message: format!(
                     "Rule did not evaluate to a boolean (got {}): {rule_str}",
                     other.describe()
@@ -863,26 +1100,87 @@ fn format_failed_conjuncts(failed: &[&Expression]) -> Option<String> {
     }
 }
 
-fn suggest_rename_for_failure(
+fn collect_rename_candidates(
     rule_expr: &Expression,
     failed: &[&Expression],
     basename: &str,
     ext: &str,
     is_dir: bool,
-) -> Option<String> {
-    if let Expression::Reference(name) = rule_expr {
-        if let Some(s) = suggest_case_rename(basename, ext, is_dir, name) {
-            return Some(s);
-        }
-    }
-    for expr in failed {
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_from = |expr: &Expression| {
         if let Expression::Reference(name) = expr {
             if let Some(s) = suggest_case_rename(basename, ext, is_dir, name) {
-                return Some(s);
+                if !out.contains(&s) {
+                    out.push(s);
+                }
             }
         }
+    };
+    push_from(rule_expr);
+    for expr in failed {
+        push_from(expr);
     }
-    None
+    out
+}
+
+fn replace_file_name(path: &Path, new_name: &str) -> PathBuf {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(new_name),
+        _ => PathBuf::from(new_name),
+    }
+}
+
+/// Verify that renaming `path` to `suggested_name` actually satisfies the
+/// effective rule in `config` (honoring all `&&` conjuncts, user-overridden
+/// custom matchers, and path scopes).
+#[allow(clippy::too_many_arguments)]
+fn candidate_satisfies_config(
+    path: &Path,
+    eval_path: &Path,
+    rel_path: &Path,
+    suggested_name: &str,
+    is_dir: bool,
+    root_dir: &Path,
+    config: &ParsedConfig,
+    path_rule_patterns: &[(Pattern, &HashMap<String, RuleEntry>)],
+    caches: &mut LintCaches,
+) -> bool {
+    let candidate_rel = replace_file_name(rel_path, suggested_name);
+    let Some((_, _, entry)) = find_matching_rule(
+        &candidate_rel,
+        suggested_name,
+        is_dir,
+        &config.raw.lintp.config.global_rules,
+        path_rule_patterns,
+    ) else {
+        return true;
+    };
+
+    if caches.ensure_rule_parsed(&entry.rule).is_err() {
+        return false;
+    }
+    let rule_expr = caches.get_rule_expr(&entry.rule);
+    // For directories, evaluate filesystem functions (`exists`, `children`)
+    // against the existing on-disk directory while binding name/path variables
+    // to the suggested name.
+    let candidate_path = if is_dir {
+        path.to_path_buf()
+    } else {
+        replace_file_name(path, suggested_name)
+    };
+    let candidate_eval = replace_file_name(eval_path, suggested_name);
+    let extracted = ExtractedVars::from_path(&candidate_eval, &candidate_rel);
+    let context = build_eval_context(
+        suggested_name,
+        &extracted,
+        &candidate_path,
+        is_dir,
+        root_dir,
+        config,
+        caches,
+    );
+    matches!(evaluate_impl(rule_expr, &context), Ok(Value::Boolean(true)))
 }
 
 fn collect_conjuncts<'a>(expr: &'a Expression, out: &mut Vec<&'a Expression>) {
@@ -897,4 +1195,207 @@ fn collect_conjuncts<'a>(expr: &'a Expression, out: &mut Vec<&'a Expression>) {
         }
         _ => out.push(expr),
     }
+}
+
+/// Rename failing files and directories that have a concrete case-conversion
+/// suggestion, ordered deepest-path-first so nested files rename before their
+/// parent directories.
+///
+/// Refuses to overwrite existing files or collide with another planned rename,
+/// and uses a two-step temporary rename for case-only renames so macOS and
+/// Windows case-insensitive filesystems update the on-disk casing reliably.
+pub fn apply_fixes(results: &[LintResult], dry_run: bool) -> FixReport {
+    let mut fixable: Vec<(&PathBuf, &str, &str, Severity)> = Vec::new();
+    let mut unfixable: Vec<LintResult> = Vec::new();
+
+    for result in results {
+        if let LintResult::Failure {
+            path,
+            rule,
+            suggestion,
+            severity,
+            ..
+        } = result
+        {
+            if let Some(suggested) = suggestion.as_deref() {
+                fixable.push((path, rule.as_str(), suggested, *severity));
+            } else {
+                unfixable.push(result.clone());
+            }
+        }
+    }
+
+    // Rename deepest entries first so files inside a renamed directory move
+    // before their parent directory's name changes.
+    fixable.sort_by(|(a, _, _, _), (b, _, _, _)| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| a.cmp(b))
+    });
+
+    let mut entries = Vec::with_capacity(fixable.len());
+    let mut claimed: HashSet<PathBuf> = HashSet::new();
+    let mut claimed_folded: HashSet<String> = HashSet::new();
+    let mut tmp_counter: usize = 0;
+
+    for (from, rule, suggested, severity) in fixable {
+        let to = replace_file_name(from, suggested);
+        let to_folded = to.to_string_lossy().to_lowercase();
+        let case_only = is_case_only_rename(from, &to);
+
+        let collides = claimed.contains(&to)
+            || claimed_folded.contains(&to_folded)
+            || if case_only {
+                exact_name_exists_in_parent(&to)
+            } else {
+                to.symlink_metadata().is_ok()
+            };
+
+        if collides {
+            entries.push(FixEntry {
+                from: from.clone(),
+                to,
+                rule: rule.to_string(),
+                severity,
+                status: FixStatus::SkippedCollision,
+            });
+            continue;
+        }
+
+        let status = if dry_run {
+            claimed.insert(to.clone());
+            claimed_folded.insert(to_folded);
+            FixStatus::Renamed
+        } else {
+            tmp_counter += 1;
+            match rename_path(from, &to, case_only, tmp_counter) {
+                Ok(()) => {
+                    claimed.insert(to.clone());
+                    claimed_folded.insert(to_folded);
+                    FixStatus::Renamed
+                }
+                Err(e) => FixStatus::Error(e.to_string()),
+            }
+        };
+
+        entries.push(FixEntry {
+            from: from.clone(),
+            to,
+            rule: rule.to_string(),
+            severity,
+            status,
+        });
+    }
+
+    FixReport {
+        dry_run,
+        entries,
+        unfixable,
+    }
+}
+
+/// Snapshot all non-ignored `(path, is_dir)` entries under `targets` for
+/// `--watch` change detection, honoring both `ignore:` and `.gitignore` so
+/// ignored trees (like `node_modules` or `target`) are never walked.
+pub fn collect_watched_entries(
+    root: &Path,
+    targets: &[PathBuf],
+    config: &ParsedConfig,
+    respect_gitignore: bool,
+) -> Vec<(PathBuf, bool)> {
+    let gitignore_root = (respect_gitignore || config.raw.lintp.respect_gitignore).then_some(root);
+    let Ok(compiled) = CompiledMatchers::compile(config, gitignore_root) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for target in targets {
+        let Ok(meta) = std::fs::symlink_metadata(target) else {
+            continue;
+        };
+        let is_dir = if meta.file_type().is_symlink() {
+            std::fs::metadata(target).is_ok_and(|m| m.is_dir())
+        } else {
+            meta.is_dir()
+        };
+        if !is_dir {
+            entries.push((target.clone(), false));
+            continue;
+        }
+        let walk_anchor = if path_is_within(root, target) {
+            root
+        } else {
+            target
+        };
+        for entry in WalkDir::new(target)
+            .min_depth(1)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_entry(|e| {
+                let rel = compute_rel_path(walk_anchor, e.path());
+                let dir = e.file_type().is_dir() || (e.path_is_symlink() && e.path().is_dir());
+                compiled.first_matching_ignore(&rel, dir, false).is_none()
+            })
+            .flatten()
+        {
+            let dir =
+                entry.file_type().is_dir() || (entry.path_is_symlink() && entry.path().is_dir());
+            entries.push((entry.into_path(), dir));
+        }
+    }
+    entries
+}
+
+fn is_case_only_rename(from: &Path, to: &Path) -> bool {
+    if from.parent() != to.parent() {
+        return false;
+    }
+    let (Some(a), Some(b)) = (from.file_name(), to.file_name()) else {
+        return false;
+    };
+    a != b
+        && a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+/// Check whether an entry with the exact filename of `target` already exists
+/// in `target`'s parent directory (distinguishes real collisions from same-file
+/// case-only matches on case-insensitive filesystems).
+fn exact_name_exists_in_parent(target: &Path) -> bool {
+    let Some(expected) = target.file_name() else {
+        return false;
+    };
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return false;
+    };
+    entries.flatten().any(|entry| entry.file_name() == expected)
+}
+
+fn rename_path(from: &Path, to: &Path, case_only: bool, seq: usize) -> std::io::Result<()> {
+    if !case_only {
+        return std::fs::rename(from, to);
+    }
+    let parent = from
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let pid = std::process::id();
+    let mut attempt = seq;
+    let tmp = loop {
+        let candidate = parent.join(format!(".lintp-fix-tmp-{pid}-{attempt}"));
+        if candidate.symlink_metadata().is_err() {
+            break candidate;
+        }
+        attempt += 1;
+    };
+    std::fs::rename(from, &tmp)?;
+    if let Err(err) = std::fs::rename(&tmp, to) {
+        let _ = std::fs::rename(&tmp, from);
+        return Err(err);
+    }
+    Ok(())
 }

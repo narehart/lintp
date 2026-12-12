@@ -46,6 +46,24 @@ cargo install lintp            # compiles with your Rust toolchain (1.85+)
 cargo install lintp --locked   # exact tested dependency versions
 ```
 
+### Pre-commit
+
+Use [pre-commit](https://pre-commit.com/) with the hooks shipped in `.pre-commit-hooks.yaml`:
+
+```yaml title=".pre-commit-config.yaml"
+repos:
+  - repo: https://github.com/narehart/lintp
+    rev: v0.13.0 # or latest tag (>= v0.13.0)
+    hooks:
+      - id: lintp-staged # checks staged files and their ancestor directories
+```
+
+Use `id: lintp` instead if you prefer pre-commit to pass filenames directly (`pass_filenames: true`).
+
+### Environment variables
+
+When invoking via the npm wrapper (`lintp-cli`), set `LINTP_BINARY=/path/to/lintp` to point at an explicit binary (useful for air-gapped CI, Nix/Homebrew installs, or testing a local build).
+
 ### From source
 
 The project uses [asdf](https://asdf-vm.com/) to pin Node.js and Rust versions.
@@ -60,7 +78,7 @@ cargo build --release
 
 ## Quick Start <!-- note: first config, first run -->
 
-Run `lintp --init` to generate a starter `lintp.yml` tailored to your repo, or write one by hand (both `lintp.yml` and `lintp.yaml` are auto-discovered). Common case styles — `kebab-case`, `snake-case`, `camel-case`, `pascal-case`, and `screaming-snake-case` (plus `snake_case`, `camelCase`, `PascalCase`, `SCREAMING_SNAKE_CASE`) — are built in and can be overridden under `custom-matchers`:
+Run `lintp --init` to generate a starter `lintp.yml` tailored to your repo — it inspects existing files to infer your dominant naming conventions per extension and falls back to language defaults. Both `lintp.yml` and `lintp.yaml` are auto-discovered. Common case styles — `kebab-case`, `snake-case`, `camel-case`, `pascal-case`, and `screaming-snake-case` (plus `snake_case`, `camelCase`, `PascalCase`, `SCREAMING_SNAKE_CASE`) — are built in (run `lintp --list-matchers` to view all built-ins) and can be overridden under `custom-matchers`:
 
 ```yaml title="lintp.yml"
 # yaml-language-server: $schema=https://narehart.github.io/lintp/lintp.schema.json
@@ -106,6 +124,7 @@ $BASENAME  # filename without extension      "index.test"
 $EXT       # extension without the dot       "js"
 $PATH      # full file path                  "./src/index.test.js"
 $PARENT    # parent directory path           "./src"
+$DEPTH     # nesting depth under root (int)  1
 $item      # current item inside any(), all(), map(), filter()
 ```
 
@@ -169,11 +188,11 @@ lintp:
     - "*.tmp"
 ```
 
-### Custom failure messages
+### Custom failure messages & severity
 
-Any rule can be a map with a `message` that replaces the raw expression in failure output — point teammates at your conventions doc instead of a regex.
+Any rule can be a map with a `message` that replaces the raw expression in failure output, and an optional `severity` (`error` by default, or `warn`). `severity: warn` reports violations as warnings and still exits `0` unless `--deny-warnings` is passed — ideal for rolling out new conventions gradually.
 
-```yaml title="lintp.yml — custom message"
+```yaml title="lintp.yml — custom message & severity"
 lintp:
   custom-matchers:
     component-file: "matches($BASENAME, /^[A-Z][a-zA-Z0-9]*$/)"
@@ -181,10 +200,24 @@ lintp:
     .tsx:
       rule: "component-file"
       message: "Components must be PascalCase (see CONTRIBUTING.md)"
+    .md:
+      rule: "kebab-case"
+      severity: warn
 ```
 
 ```text title="shell — failure output"
 ✗ src/badName.tsx (.tsx)  Components must be PascalCase (see CONTRIBUTING.md)
+```
+
+### Config inheritance (`extends`)
+
+Share base conventions across packages in a monorepo with `extends:` (a single path or a list of paths, resolved relative to the declaring config file). Layers merge left-to-right so child configs override matching custom matchers, global rules, and scoped rules while inheriting the rest. A config that sets `extends:` can omit `config:`.
+
+```yaml title="packages/web/lintp.yml — extending a base config"
+lintp:
+  extends: ../../lintp.base.yml
+  config:
+    .tsx: "pascal-case"
 ```
 
 ## DSL at a Glance <!-- site:skip -->
@@ -198,6 +231,7 @@ The built-in functions (full documentation with examples in the [DSL Reference](
 | `startsWith(s, prefix)`    | String starts with prefix                         |
 | `endsWith(s, suffix)`      | String ends with suffix                           |
 | `without(s, suffix)`       | Remove a suffix if present                        |
+| `lower(s)` / `upper(s)`    | Convert a string to lowercase / uppercase         |
 | `count(s or list)`         | Length of a string (characters) or list           |
 | `in(item, list)`           | List membership                                   |
 | `any(list, expr)`          | True if any item satisfies `expr` (binds `$item`) |
@@ -212,48 +246,72 @@ The built-in functions (full documentation with examples in the [DSL Reference](
 ## CLI Reference <!-- note: flags, exit codes, output -->
 
 ```text title="shell — usage"
-lintp                          # lint cwd with ./lintp.yml (or lintp.yaml)
-lintp /path/to/project         # lint a specific directory (auto-discovers its config)
-lintp src/a.ts src/b.ts        # lint specific files (great for lint-staged / pre-commit)
-lintp --staged                 # lint only files staged in git
-lintp --diff origin/main       # lint only files changed since a git ref
-lintp --init                   # generate a starter lintp.yml (or pass --config <FILE>)
-lintp --config custom.yml      # custom config file
-lintp --verbose                # also list passing files and elapsed timing
-lintp --quiet                  # exit code only, no stdout
-lintp --max-errors 20          # cap printed failures in human output
-lintp --format json            # machine-readable output
-lintp --format github          # GitHub Actions PR diff annotations (::error ...)
-lintp --color always           # control ANSI colors (auto | always | never)
-lintp --respect-gitignore      # also exclude paths matched by .gitignore
-lintp --check-config           # validate config and report warnings without walking
-lintp --check-config --strict  # fail (exit 2) if config validation emits any warnings
-lintp --explain src/Button.tsx # inspect scope, rule, custom matchers, variables, and outcome
-lintp --completions zsh        # print shell completion script (bash | zsh | fish | powershell)
+lintp                              # lint cwd with ./lintp.yml (or lintp.yaml)
+lintp /path/to/project             # lint a specific directory (auto-discovers its config)
+lintp src/a.ts src/b.ts            # lint specific files (great for lint-staged / pre-commit)
+lintp --staged                     # lint staged git files and their ancestor directories
+lintp --diff origin/main           # lint files changed since a git ref (plus ancestor directories)
+lintp --fix                        # auto-rename failing files/dirs with built-in case suggestions
+lintp --fix --dry-run              # preview --fix renames without modifying files on disk
+lintp --watch                      # re-lint automatically when files, dirs, or config change
+lintp --watch --watch-interval 500 # customize --watch poll interval in ms (default 300, min 50)
+lintp --init                       # generate a starter lintp.yml (infers conventions; honors --config)
+lintp --config custom.yml          # custom config file
+lintp --verbose                    # list passing files + timing (or config summary with --check-config)
+lintp --quiet                      # exit code only, no stdout
+lintp --deny-warnings              # fail (exit 1) when any severity: warn rule is violated
+lintp --max-errors 20              # cap printed failures in human output
+lintp --format json                # machine-readable output
+lintp --format github              # GitHub Actions PR diff annotations (::error / ::warning)
+lintp --format sarif               # SARIF 2.1.0 JSON (GitHub Code Scanning, VS Code, GitLab)
+lintp --color always               # control ANSI colors (auto | always | never)
+lintp --respect-gitignore          # honor .gitignore files (including nested, !negation, .git/info/exclude)
+lintp --check-config               # validate config and report warnings without walking
+lintp --check-config --strict      # fail (exit 2) if config validation emits any warnings
+lintp --check-config --verbose     # also print loaded matchers, rules, scopes, and ignore summary
+lintp --explain a.ts b.ts          # inspect scope, rule, matchers, variables, and outcome for 1+ paths
+lintp --list-matchers              # list built-in matchers, variables, functions (plus custom matchers)
+lintp --completions zsh            # print shell completion script (bash | zsh | fish | powershell)
 ```
 
-Exit code `0` when everything passes, `1` on lint violations, and `2` on configuration, usage, or runtime errors — so CI can distinguish rule failures from broken configs.
+Exit code `0` when everything passes (including warn-only runs unless `--deny-warnings` is set), `1` on lint violations (or unfixed/dry-run violations under `--fix`), and `2` on configuration, usage, or runtime errors — so CI can distinguish rule failures from broken configs.
 
-### JSON output
+### Auto-fixing case violations
+
+`lintp --fix` safely renames files and directories whose failing rule has a built-in case suggestion (`kebab-case`, `snake-case`, `camel-case`, `pascal-case`, `screaming-snake-case`):
+
+- Renames deepest paths first so nested files move before their parent directory.
+- Uses a two-step temporary rename for case-only renames (e.g. `BadFile.js` → `badFile.js`) so macOS and Windows filesystems update casing reliably.
+- Refuses to overwrite existing targets or colliding renames (reported as skipped).
+- Preview planned renames without touching disk via `lintp --fix --dry-run`.
+
+### JSON & SARIF output
 
 `--format json` writes a single JSON document to stdout and nothing else, so
 it can be piped straight into a parser. `summary` always describes the whole
-run; `results` lists the failures, plus the passing paths when `--verbose` is
-given.
+run; `results` lists the failures and warnings, plus the passing paths when
+`--verbose` is given. Failures include `severity` (`"error"` or `"warn"`), plus
+optional `scope` (when a path-scoped rule won) and `suggestion` (when a
+built-in case rename applies) fields:
 
 ```json title="shell — lintp --format json"
 {
-  "summary": { "checked": 128, "passed": 127, "failed": 1 },
+  "summary": { "checked": 128, "passed": 127, "failed": 1, "warnings": 0 },
   "results": [
     {
       "status": "failure",
       "path": "./src/badFile.js",
       "rule": ".js",
+      "severity": "error",
+      "scope": "src/*",
+      "suggestion": "bad-file.js",
       "message": "expected kebab-case (e.g. bad-file.js)"
     }
   ]
 }
 ```
+
+Use `--format sarif` to emit a SARIF 2.1.0 JSON report suitable for GitHub Code Scanning (`github/codeql-action/upload-sarif`), VS Code SARIF Viewer, and GitLab SAST.
 
 Paths use forward slashes on every platform. On normal lint runs, a configuration error reports on stderr and exits `2`, leaving stdout empty rather than emitting a partial document; with `--check-config --format json`, invalid configs emit `{ "valid": false, "config": "...", "error": "..." }` on stdout and exit `2`. When a rule is a chain of `&&` conditions, the failing condition(s) are listed in the `(failed: …)` suffix, and built-in case rules include an `(e.g. …)` rename hint.
 
@@ -288,7 +346,7 @@ Paths use forward slashes on every platform. On normal lint runs, a configuratio
   → matchers may not reference each other in a cycle
 ```
 
-Debugging a rule: run `lintp --explain <path>` to inspect the matched scope, rule, bound variables, and outcome for a single path (works even for paths that don't exist yet), or `lintp --check-config` to validate your config and spot unused matchers.
+Debugging a rule: run `lintp --explain <path>...` to inspect the matched scope, rule, bound variables, and outcome for one or more paths (works even for paths that don't exist yet), `lintp --list-matchers` to see all built-in and custom matchers, or `lintp --check-config --verbose` to validate your config and inspect loaded rules.
 
 ## Additional Resources <!-- site:skip -->
 

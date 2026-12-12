@@ -12,7 +12,7 @@ use anyhow::Result;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use lintp::config::{Config, LintPConfig, RuleConfig, RuleEntry};
+use lintp::config::{Config, LintPConfig, RuleConfig, RuleEntry, Severity};
 use lintp::dsl::ast::Expression;
 use lintp::dsl::evaluator::{EvaluationContext, Value};
 use lintp::dsl::parser::parse_expression;
@@ -22,6 +22,7 @@ pub fn rule(rule: &str) -> RuleEntry {
     RuleEntry {
         rule: rule.to_string(),
         message: None,
+        severity: Severity::Error,
     }
 }
 
@@ -170,6 +171,7 @@ pub fn create_test_config() -> Config {
 
     Config {
         lintp: LintPConfig {
+            extends: Vec::new(),
             custom_matchers,
             config: rule_config,
             ignore,

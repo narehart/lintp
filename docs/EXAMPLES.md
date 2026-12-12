@@ -2,7 +2,7 @@
 
 This document provides practical, real-world examples of lintp configurations for different project types and scenarios.
 
-> **Tip:** Common case styles (`kebab-case`, `snake-case`/`snake_case`, `camel-case`/`camelCase`, `pascal-case`/`PascalCase`, `screaming-snake-case`/`SCREAMING_SNAKE_CASE`) are built in and don't need to be listed under `custom-matchers:` unless you want to override them. You can also run `lintp --init` to scaffold a starter config for your project.
+> **Tip:** Common case styles (`kebab-case`, `snake-case`/`snake_case`, `camel-case`/`camelCase`, `pascal-case`/`PascalCase`, `screaming-snake-case`/`SCREAMING_SNAKE_CASE`) are built in and don't need to be listed under `custom-matchers:` unless you want to override them. Run `lintp --init` to scaffold a starter config tailored to your existing file conventions, `lintp --list-matchers` to view all built-ins, and `lintp --fix --dry-run` to preview automatic case renames.
 
 ## Table of Contents <!-- site:skip -->
 
@@ -563,6 +563,22 @@ lintp:
     - node_modules
     - .git
     - "*.log"
+```
+
+### Shared Monorepo Base Config (`extends` & `severity: warn`)
+
+Place shared matchers and defaults in a root base config, then extend it from individual packages:
+
+```yaml
+# packages/web/lintp.yml
+lintp:
+  extends: ../../lintp.base.yml
+  config:
+    .tsx: "pascal-case"
+    .ts:
+      rule: "kebab-case && $DEPTH <= 5"
+      severity: warn
+      message: "Prefer kebab-case and <= 5 nesting levels for TypeScript files"
 ```
 
 These examples demonstrate various real-world scenarios and how to configure lintp for different project types and requirements.

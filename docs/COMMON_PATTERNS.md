@@ -6,7 +6,7 @@ This document defines reusable patterns that are used throughout the lintp docum
 
 ### Case Conventions
 
-`kebab-case`, `snake-case` / `snake_case`, `camel-case` / `camelCase`, `pascal-case` / `PascalCase`, and `screaming-snake-case` / `SCREAMING_SNAKE_CASE` are **built in** — you can reference them directly in rules without defining them under `custom-matchers:`. Their equivalent regexes are shown below if you want to customize or override them:
+`kebab-case`, `snake-case` / `snake_case`, `camel-case` / `camelCase`, `pascal-case` / `PascalCase`, and `screaming-snake-case` / `SCREAMING_SNAKE_CASE` are **built in** — you can reference them directly in rules without defining them under `custom-matchers:`, and inspect them from the CLI with `lintp --list-matchers`. Their equivalent regexes are shown below if you want to customize or override them:
 
 ```yaml
 # kebab-case: lowercase with hyphens
@@ -178,6 +178,21 @@ For directory sets, the same shape applies to `.dir`:
     # the $PARENT guard applies the allowlist only to src/'s direct children
     rule: '!endsWith($PARENT, "/src") || in($BASENAME, ["ecs", "hooks", "constants", "ui"])'
     message: "new src/ directories must be added to lintp.yml"
+```
+
+## Nesting Depth, Case Normalization & Gradual Rollout
+
+Combine `$DEPTH`, `lower()`/`upper()`, and `severity: warn` for structural guardrails and incremental adoption:
+
+```yaml
+lintp:
+  config:
+    .dir:
+      rule: "kebab-case && $DEPTH <= 4"
+      message: "Directories must be kebab-case and at most 4 levels deep"
+    .md:
+      rule: 'kebab-case || in(lower($BASENAME), ["readme", "changelog", "license"])'
+      severity: warn
 ```
 
 ## Usage in Configuration

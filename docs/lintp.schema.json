@@ -10,9 +10,26 @@
     "lintp": {
       "type": "object",
       "description": "Top-level lintp configuration block.",
-      "required": ["config"],
+      "anyOf": [{ "required": ["config"] }, { "required": ["extends"] }],
       "additionalProperties": false,
       "properties": {
+        "extends": {
+          "description": "One or more base lintp config file paths (resolved relative to this file) merged left-to-right before applying this file's settings.",
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          ]
+        },
         "custom-matchers": {
           "type": "object",
           "description": "Named reusable DSL expressions that rules can reference by name. Overrides built-in matchers (kebab-case, snake-case, camel-case, pascal-case, screaming-snake-case) when given the same name.",
@@ -52,7 +69,7 @@
         },
         "respect-gitignore": {
           "type": "boolean",
-          "description": "When true, also exclude paths matched by the project root's .gitignore file.",
+          "description": "When true, also exclude paths matched by .gitignore files (including nested .gitignore, !negation, trailing / directory rules, and .git/info/exclude).",
           "default": false
         }
       }
@@ -60,7 +77,7 @@
   },
   "definitions": {
     "ruleValue": {
-      "description": "Either an inline DSL expression string or an object with 'rule' and an optional human-readable 'message'.",
+      "description": "Either an inline DSL expression string or an object with 'rule', optional 'message', and optional 'severity' ('error' or 'warn').",
       "oneOf": [
         {
           "type": "string",
@@ -80,6 +97,12 @@
             "message": {
               "type": "string",
               "description": "Custom failure message shown instead of the raw expression when the rule fails."
+            },
+            "severity": {
+              "type": "string",
+              "enum": ["error", "warn"],
+              "default": "error",
+              "description": "Rule severity: 'error' fails the run (exit 1); 'warn' reports a warning and exits 0 unless --deny-warnings is passed."
             }
           }
         }

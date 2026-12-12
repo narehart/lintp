@@ -4,19 +4,20 @@ Complete reference for the lintp Domain-Specific Language (DSL) used in configur
 
 ## Overview
 
-The lintp DSL is a powerful expression language for defining file and directory validation rules. It supports variables, operators, functions, and complex expressions that can be composed to create sophisticated validation logic.
+The lintp DSL is a powerful expression language for defining file and directory validation rules. It supports variables, operators, functions, and complex expressions that can be composed to create sophisticated validation logic. Run `lintp --list-matchers` at any time to print all built-in matchers, variables, functions, and any custom matchers defined in your config.
 
 ## Variables
 
 ### Built-in File Variables
 
-| Variable    | Description                       | Example Value                   |
-| ----------- | --------------------------------- | ------------------------------- |
-| `$NAME`     | Full filename including extension | `"Button.tsx"`                  |
-| `$BASENAME` | Filename without extension        | `"Button"`                      |
-| `$EXT`      | File extension (without dot)      | `"tsx"`                         |
-| `$PATH`     | Full file path                    | `"./src/components/Button.tsx"` |
-| `$PARENT`   | Parent directory path             | `"./src/components"`            |
+| Variable    | Description                            | Example Value                   |
+| ----------- | -------------------------------------- | ------------------------------- |
+| `$NAME`     | Full filename including extension      | `"Button.tsx"`                  |
+| `$BASENAME` | Filename without extension             | `"Button"`                      |
+| `$EXT`      | File extension (without dot)           | `"tsx"`                         |
+| `$PATH`     | Full file path                         | `"./src/components/Button.tsx"` |
+| `$PARENT`   | Parent directory path                  | `"./src/components"`            |
+| `$DEPTH`    | Nesting depth under project root (int) | `2`                             |
 
 Relative targets — whether walking `.`, linting `src/index.ts`, or running
 `lintp --explain .codex` — are normalized to `./`-prefixed paths relative to
@@ -54,6 +55,9 @@ rule: 'contains($PATH, "/components/")'
 
 # Check parent directory
 rule: 'endsWith($PARENT, "/tests")'
+
+# Limit directory nesting depth (0 = root, 1 = src/main.rs, 2 = src/dsl/parser.rs)
+rule: '$DEPTH <= 4'
 ```
 
 ## Literals
@@ -343,6 +347,24 @@ Remove suffix from string if present.
 without($BASENAME, ".test")                      # Remove .test suffix
 without($NAME, ".js")                            # Remove .js extension
 without(without($BASENAME, "-util"), "-helper")  # Chain removals
+```
+
+#### `lower(string)`
+
+Convert a string to lowercase (Unicode-aware).
+
+```yaml
+lower($BASENAME) == "readme"                # Case-insensitive filename match
+lower($EXT) == "jpg"                        # Case-insensitive extension check
+```
+
+#### `upper(string)`
+
+Convert a string to uppercase (Unicode-aware).
+
+```yaml
+$BASENAME == upper($BASENAME)               # Require all-uppercase basename
+upper($NAME) == "DOCKERFILE"                # Case-insensitive Dockerfile check
 ```
 
 #### `count(string_or_list)`
