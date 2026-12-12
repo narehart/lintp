@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.14.0 (2026-12-12)
+
+## What's Changed
+* feat: add extends, warn severity, sarif format, watch mode, and dsl helpers by @narehart in https://github.com/narehart/lintp/pull/160
+
+
+**Full Changelog**: https://github.com/narehart/lintp/compare/v0.13.2...v0.14.0
+
 ## 0.13.2 (2026-12-11)
 
 ## What's Changed
