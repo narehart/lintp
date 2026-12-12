@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.14.1 (2026-12-12)
+
+## What's Changed
+* chore(deps-dev): bump typescript from 5.9.3 to 6.0.3 by @dependabot[bot] in https://github.com/narehart/lintp/pull/149
+* docs: refresh demo gif by @lintp-release-bot[bot] in https://github.com/narehart/lintp/pull/162
+
+
+**Full Changelog**: https://github.com/narehart/lintp/compare/v0.14.0...v0.14.1
+
 ## 0.14.0 (2026-12-12)
 
 ## What's Changed
