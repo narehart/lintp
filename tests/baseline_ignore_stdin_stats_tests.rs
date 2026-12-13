@@ -249,6 +249,45 @@ lintp:
     assert_eq!(bad_ver.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&bad_ver.stderr).contains("Unsupported baseline version 99"));
 
+    // 8. --write-baseline conflicts with partial-scope flags (--staged, --diff, --stdin)
+    for extra in [&["--staged"][..], &["--diff", "HEAD"][..], &["--stdin"][..]] {
+        let mut cmd = Command::new(bin());
+        cmd.current_dir(root)
+            .args(["--write-baseline", "baseline.json"])
+            .args(extra);
+        let conflict = cmd.output()?;
+        assert_eq!(
+            conflict.status.code(),
+            Some(2),
+            "expected clap conflict for --write-baseline with {extra:?}"
+        );
+    }
+
+    // 9. --write-baseline on a clean tree writes 0 entries cleanly in human mode
+    let clean_dir = TempDir::new()?;
+    fs::write(
+        clean_dir.path().join("lintp.yml"),
+        "lintp:\n  config:\n    .ts: kebab-case\n  ignore:\n    - lintp.yml\n",
+    )?;
+    fs::write(clean_dir.path().join("good-file.ts"), "")?;
+    let empty_base = Command::new(bin())
+        .current_dir(clean_dir.path())
+        .args(["--write-baseline", "empty-baseline.json"])
+        .output()?;
+    assert_eq!(empty_base.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&empty_base.stdout).contains("Wrote 0 baseline entries"),
+        "got: {}",
+        String::from_utf8_lossy(&empty_base.stdout)
+    );
+    let empty_doc: serde_json::Value = serde_json::from_str(&fs::read_to_string(
+        clean_dir.path().join("empty-baseline.json"),
+    )?)?;
+    assert_eq!(
+        empty_doc,
+        serde_json::json!({ "version": 1, "entries": [] })
+    );
+
     Ok(())
 }
 

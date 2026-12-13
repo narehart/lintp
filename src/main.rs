@@ -107,7 +107,7 @@ struct Cli {
     baseline: Option<PathBuf>,
 
     /// Write current violations to a baseline file and exit 0
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["init", "check_config", "explain", "completions", "list_matchers", "fix", "watch", "baseline"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["init", "check_config", "explain", "completions", "list_matchers", "fix", "watch", "baseline", "staged", "diff", "stdin"])]
     write_baseline: Option<PathBuf>,
 
     /// Read target file/directory paths from stdin (one per line)
@@ -756,25 +756,13 @@ fn run() -> Result<CliOutcome> {
     let lint_targets = if is_git_mode {
         let changed = resolve_git_targets(&root, cli.staged, cli.diff.as_deref())?;
         if changed.is_empty() {
-            return handle_empty_targets(
-                cli.write_baseline.as_deref(),
-                cli.format,
-                cli.quiet,
-                "✓ 0 changed files",
-                &mut out,
-            );
+            return handle_empty_targets(cli.format, cli.quiet, "✓ 0 changed files", &mut out);
         }
         changed
     } else if cli.stdin {
         let stdin_paths = read_paths_from_reader(std::io::stdin().lock(), cli.stdin_null)?;
         if stdin_paths.is_empty() {
-            return handle_empty_targets(
-                cli.write_baseline.as_deref(),
-                cli.format,
-                cli.quiet,
-                "✓ 0 paths from stdin",
-                &mut out,
-            );
+            return handle_empty_targets(cli.format, cli.quiet, "✓ 0 paths from stdin", &mut out);
         }
         for target in &stdin_paths {
             if !target.exists() {
@@ -877,33 +865,11 @@ fn run() -> Result<CliOutcome> {
 }
 
 fn handle_empty_targets(
-    write_baseline: Option<&Path>,
     format: Format,
     quiet: bool,
     human_msg: &str,
     out: &mut impl Write,
 ) -> Result<CliOutcome> {
-    if let Some(dest) = write_baseline {
-        write_baseline_file(dest, Path::new("."), &[])?;
-        if !quiet {
-            let shown = display_rel_to_cwd(dest);
-            if format == Format::Json {
-                serde_json::to_writer_pretty(
-                    &mut *out,
-                    &serde_json::json!({ "baseline": shown, "entries": 0 }),
-                )?;
-                writeln!(out)?;
-            } else {
-                writeln!(
-                    out,
-                    "{} Wrote 0 baseline entries to {}",
-                    "✓".green(),
-                    shown.cyan()
-                )?;
-            }
-        }
-        return Ok(CliOutcome::Passed);
-    }
     if !quiet {
         match format {
             Format::Human => writeln!(out, "{}", human_msg.green())?,
