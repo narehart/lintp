@@ -65,13 +65,16 @@ jobs:
       # error that fails the job (observed on the 0.3.2 and post-merge runs).
       # Gate on the string output and parse the JSON in shell instead.
       - name: Enable auto-merge on the release PR
-        if: ${{ inputs.tag == '' && steps.release.outputs.prs_created == 'true' }}
+        if: ${{ inputs.tag == '' && steps.release.outputs.pr != '' }}
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           RELEASE_PR: ${{ steps.release.outputs.pr }}
+          REPO: ${{ github.repository }}
         run: |
-          gh pr merge --merge --auto "$(jq -r .number <<< "$RELEASE_PR")" \
-            --repo ${{ github.repository }}
+          PR_NUMBER="$(jq -r '.number // empty' <<< "$RELEASE_PR")"
+          if [ -n "$PR_NUMBER" ]; then
+            gh pr merge --merge --auto "$PR_NUMBER" --repo "$REPO"
+          fi
 
       - name: Resolve release outputs
         id: resolve

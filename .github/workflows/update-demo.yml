@@ -77,11 +77,15 @@ jobs:
 
           EXISTING=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // ""')
           if [ -z "$EXISTING" ]; then
-            gh pr create \
+            PR_URL=$(gh pr create \
               --base main \
               --head "$BRANCH" \
               --title "docs: refresh demo gif" \
-              --body "Automatically re-recorded \`docs/assets/demo.gif\` from \`scripts/demo.tape\` after CLI output changes on \`main\`."
+              --body "Automatically re-recorded \`docs/assets/demo.gif\` from \`scripts/demo.tape\` after CLI output changes on \`main\`.")
+            PR_NUMBER="${PR_URL##*/}"
           else
-            echo "Updated existing PR #$EXISTING."
+            PR_NUMBER="$EXISTING"
+            echo "Updated existing PR #$PR_NUMBER."
           fi
+
+          gh pr merge --merge --auto "$PR_NUMBER" --repo "${{ github.repository }}"
