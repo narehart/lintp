@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.15.1 (2026-12-13)
+
+## What's Changed
+* perf: optimize dsl evaluator, rule lookup, siblings, gitignore, and watch by @narehart in https://github.com/narehart/lintp/pull/167
+
+
+**Full Changelog**: https://github.com/narehart/lintp/compare/v0.15.0...v0.15.1
+
 ## 0.15.0 (2026-12-13)
 
 ## What's Changed
