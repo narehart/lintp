@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.15.0 (2026-12-13)
+
+## What's Changed
+* feat: add baseline, action, binstall, per-rule ignore, stdin, stats, and dsl helpers by @narehart in https://github.com/narehart/lintp/pull/164
+
+
+**Full Changelog**: https://github.com/narehart/lintp/compare/v0.14.1...v0.15.0
+
 ## 0.14.1 (2026-12-12)
 
 ## What's Changed
