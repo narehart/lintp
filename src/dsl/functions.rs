@@ -1,12 +1,77 @@
 use anyhow::{Context, Result};
 use glob::Pattern;
+use std::borrow::Cow;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::dsl::ast::Expression;
-use crate::dsl::evaluator::{DirCache, EvalContext, EvaluationContext, GlobCache, Value};
+use crate::dsl::evaluator::{
+    eval_borrowed_str, evaluate_impl, DirCache, EvalContext, EvaluationContext, GlobCache,
+    ItemContext, Value,
+};
 use crate::dsl::parser::parse_expression_impl;
 use crate::util::forward_slashes_cow;
+
+fn run_lambda(
+    name: &str,
+    lambda: &Expression,
+    context: &EvalContext,
+    drive: impl FnOnce(&mut dyn FnMut(ItemContext<'_>) -> Result<ControlFlow<()>>) -> Result<()>,
+) -> Result<Value> {
+    // Legacy form: the lambda written as a quoted string ('endsWith($item, ..)')
+    // is parsed as an expression rather than treated as a literal.
+    let parsed;
+    let lambda = if let Expression::StringLiteral(s) = lambda {
+        parsed = parse_expression_impl(s).context(format!("Failed to parse expression: {s}"))?;
+        &parsed
+    } else {
+        lambda
+    };
+
+    match name {
+        // Both stop at the first item that settles the answer, so a lambda
+        // that would error on a later item never runs. A non-boolean result
+        // decides nothing and the search continues.
+        "any" | "all" => {
+            let decisive = name == "any";
+            let mut decided = None;
+            drive(&mut |item| {
+                let item_ctx = EvalContext {
+                    item_context: Some(item),
+                    ..*context
+                };
+                if matches!(evaluate_impl(lambda, &item_ctx)?, Value::Boolean(b) if b == decisive) {
+                    decided = Some(decisive);
+                    return Ok(ControlFlow::Break(()));
+                }
+                Ok(ControlFlow::Continue(()))
+            })?;
+            Ok(Value::Boolean(decided.unwrap_or(!decisive)))
+        }
+        // map keeps what the lambda returned; filter keeps the item the
+        // lambda approved of.
+        "map" | "filter" => {
+            let keep_result = name == "map";
+            let mut result = Vec::new();
+            drive(&mut |item| {
+                let item_ctx = EvalContext {
+                    item_context: Some(item),
+                    ..*context
+                };
+                let value = evaluate_impl(lambda, &item_ctx)?;
+                if keep_result {
+                    result.push(value);
+                } else if matches!(value, Value::Boolean(true)) {
+                    result.push(item.to_value());
+                }
+                Ok(ControlFlow::Continue(()))
+            })?;
+            Ok(Value::List(result))
+        }
+        _ => Err(anyhow::anyhow!("Unknown lambda function: {name}")),
+    }
+}
 
 /// Applies a collection function (any/all/map/filter), whose lambda argument
 /// arrives unevaluated so `$item` can be bound per element.
@@ -23,74 +88,96 @@ pub(crate) fn call_lambda_function_impl(
     let Value::List(list) = collection else {
         return Err(anyhow::anyhow!("{name}() first argument must be a list"));
     };
-
-    // Legacy form: the lambda written as a quoted string ('endsWith($item, ..)')
-    // is parsed as an expression rather than treated as a literal
-    let parsed;
-    let lambda = if let Expression::StringLiteral(s) = lambda {
-        parsed = parse_expression_impl(s).context(format!("Failed to parse expression: {s}"))?;
-        &parsed
-    } else {
-        lambda
-    };
-
-    match name {
-        // Both stop at the first item that settles the answer, so a lambda
-        // that would error on a later item never runs. A non-boolean result
-        // decides nothing and the search continues.
-        "any" | "all" => {
-            let decisive = name == "any";
-            for item in list {
-                if matches!(eval_with_item(lambda, item, context)?, Value::Boolean(b) if b == decisive)
-                {
-                    return Ok(Value::Boolean(decisive));
-                }
+    run_lambda(name, lambda, context, |visit| {
+        for item in list {
+            if visit(ItemContext::Value(item))?.is_break() {
+                break;
             }
-            Ok(Value::Boolean(!decisive))
         }
-        // map keeps what the lambda returned; filter keeps the item the
-        // lambda approved of.
-        "map" | "filter" => {
-            let keep_result = name == "map";
-            let mut result = Vec::new();
-            for item in list {
-                let value = eval_with_item(lambda, item, context)?;
-                if keep_result {
-                    result.push(value);
-                } else if matches!(value, Value::Boolean(true)) {
-                    result.push(item.clone());
-                }
-            }
-            Ok(Value::List(result))
-        }
-        _ => Err(anyhow::anyhow!("Unknown lambda function: {name}")),
-    }
+        Ok(())
+    })
 }
 
-fn eval_with_item(lambda: &Expression, item: &Value, context: &EvalContext) -> Result<Value> {
-    let item_context = context.with_item(item);
-    crate::dsl::evaluator::evaluate_impl(lambda, &item_context)
+/// Direct evaluation operations on `siblings()`/`children()`/`find()` that avoid
+/// cloning every directory entry into an intermediate `Vec<Value>`.
+#[derive(Copy, Clone)]
+pub(crate) enum FsFastOp<'a> {
+    Count,
+    Contains(&'a Expression),
+    Lambda { name: &'a str, body: &'a Expression },
+}
+
+/// Evaluate `count(...)`, `in(needle, ...)`, or `any`/`all`/`map`/`filter`
+/// directly against a `siblings()`/`children()`/`find()` call without allocating
+/// an intermediate `Vec<Value>`.
+pub(crate) fn eval_fs_fast_op(
+    op: FsFastOp<'_>,
+    fs_name: &str,
+    fs_args: &[Expression],
+    context: &EvalContext,
+) -> Result<Value> {
+    match op {
+        FsFastOp::Count => {
+            let count = FsMatch::resolve_call_expr(fs_name, fs_args, context)?.count_names();
+            Ok(Value::Integer(i64::try_from(count).unwrap_or(i64::MAX)))
+        }
+        FsFastOp::Contains(needle_expr) => {
+            let needle = if let Some(s) = eval_borrowed_str(needle_expr, context) {
+                Some(s)
+            } else {
+                match evaluate_impl(needle_expr, context)? {
+                    Value::String(s) => Some(Cow::Owned(s)),
+                    _ => None,
+                }
+            };
+            let fs_match = FsMatch::resolve_call_expr(fs_name, fs_args, context)?;
+            Ok(Value::Boolean(
+                needle.is_some_and(|n| fs_match.contains_name(&n)),
+            ))
+        }
+        FsFastOp::Lambda { name, body } => {
+            let fs_match = FsMatch::resolve_call_expr(fs_name, fs_args, context)?;
+            run_lambda(name, body, context, |visit| {
+                fs_match.for_each_name(|item_name| visit(ItemContext::Str(item_name)))
+            })
+        }
+    }
 }
 
 /// Compile a glob pattern, reusing the per-run cache when available so
 /// `matches(s, "glob*")` and directory-entry filters don't recompile on every file.
-fn compile_glob(pattern: &str, cache: Option<&GlobCache>) -> Result<Pattern> {
+fn compile_glob(pattern: &str, cache: Option<&GlobCache>) -> Result<Rc<Pattern>> {
     if let Some(cache) = cache {
         if let Some(compiled) = cache.borrow().get(pattern) {
-            return Ok(compiled.clone());
+            return Ok(Rc::clone(compiled));
         }
     }
 
     let compiled =
-        Pattern::new(pattern).map_err(|e| anyhow::anyhow!("Invalid glob pattern: {e}"))?;
+        Rc::new(Pattern::new(pattern).map_err(|e| anyhow::anyhow!("Invalid glob pattern: {e}"))?);
 
     if let Some(cache) = cache {
         cache
             .borrow_mut()
-            .insert(pattern.to_string(), compiled.clone());
+            .insert(pattern.to_string(), Rc::clone(&compiled));
     }
 
     Ok(compiled)
+}
+
+/// Test `text` against a glob `pattern`, borrowing the cached `Pattern` on hits.
+pub(crate) fn match_glob_cached(
+    pattern: &str,
+    text: &str,
+    cache: Option<&GlobCache>,
+) -> Result<bool> {
+    if let Some(cache) = cache {
+        if let Some(compiled) = cache.borrow().get(pattern) {
+            return Ok(compiled.matches(text));
+        }
+    }
+    let compiled = compile_glob(pattern, cache)?;
+    Ok(compiled.matches(text))
 }
 
 /// True when `pattern` matches direct entries of a single directory (no path
@@ -169,9 +256,10 @@ fn glob_paths(pattern: &str, context: &EvalContext) -> Result<Vec<PathBuf>> {
 enum FsMatch {
     ExactFound(String),
     ExactMissing,
+    AllEntries(Rc<[String]>),
     SingleGlob {
         entries: Rc<[String]>,
-        pattern: Pattern,
+        pattern: Rc<Pattern>,
     },
     MultiGlob(Vec<PathBuf>),
 }
@@ -182,6 +270,9 @@ enum FsMatch {
 fn resolve_fs_match(base: &Path, pattern: &str, context: &EvalContext) -> Result<FsMatch> {
     if is_single_level_pattern(pattern) {
         let entries = read_dir_entries(base, context.dir_cache);
+        if pattern == "*" {
+            return Ok(FsMatch::AllEntries(entries));
+        }
         if !pattern.contains(['*', '?', '[']) {
             return if entries
                 .binary_search_by(|s| s.as_str().cmp(pattern))
@@ -201,6 +292,151 @@ fn resolve_fs_match(base: &Path, pattern: &str, context: &EvalContext) -> Result
 
     let glob_pattern = build_escaped_glob(base, pattern);
     Ok(FsMatch::MultiGlob(glob_paths(&glob_pattern, context)?))
+}
+
+impl FsMatch {
+    fn resolve_call_expr(name: &str, args: &[Expression], context: &EvalContext) -> Result<Self> {
+        let (base, pattern) = match name {
+            "siblings" => {
+                if args.len() != 1 {
+                    return Err(anyhow::anyhow!("siblings() requires 1 argument"));
+                }
+                (
+                    Cow::Borrowed(parent_dir(context.path)),
+                    eval_str_expr(
+                        &args[0],
+                        context,
+                        "siblings() argument must be a string pattern",
+                    )?,
+                )
+            }
+            "children" => {
+                if args.len() != 1 {
+                    return Err(anyhow::anyhow!("children() requires 1 argument"));
+                }
+                let pat = eval_str_expr(
+                    &args[0],
+                    context,
+                    "children() argument must be a string pattern",
+                )?;
+                if !context.path_is_dir() {
+                    return Ok(Self::ExactMissing);
+                }
+                (Cow::Borrowed(context.path), pat)
+            }
+            _ => {
+                if args.len() != 2 {
+                    return Err(anyhow::anyhow!("find() requires 2 arguments"));
+                }
+                let raw_dir = eval_str_expr(
+                    &args[0],
+                    context,
+                    "find() first argument must be a directory path",
+                )?;
+                let pat = eval_str_expr(
+                    &args[1],
+                    context,
+                    "find() second argument must be a string pattern",
+                )?;
+                (
+                    Cow::Owned(resolve_find_dir(&raw_dir, context).into_owned()),
+                    pat,
+                )
+            }
+        };
+        resolve_fs_match(&base, &pattern, context)
+    }
+
+    fn for_each_name(&self, mut visit: impl FnMut(&str) -> Result<ControlFlow<()>>) -> Result<()> {
+        match self {
+            Self::ExactFound(name) => {
+                let _ = visit(name)?;
+            }
+            Self::ExactMissing => {}
+            Self::AllEntries(entries) => {
+                for name in entries.iter() {
+                    if visit(name)?.is_break() {
+                        break;
+                    }
+                }
+            }
+            Self::SingleGlob { entries, pattern } => {
+                for name in entries.iter() {
+                    if pattern.matches(name) && visit(name)?.is_break() {
+                        break;
+                    }
+                }
+            }
+            Self::MultiGlob(paths) => {
+                for name in paths
+                    .iter()
+                    .filter_map(|path| path.file_name())
+                    .filter_map(|name| name.to_str())
+                {
+                    if visit(name)?.is_break() {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn count_names(&self) -> usize {
+        match self {
+            Self::ExactFound(_) => 1,
+            Self::ExactMissing => 0,
+            Self::AllEntries(entries) => entries.len(),
+            Self::SingleGlob { entries, pattern } => {
+                entries.iter().filter(|name| pattern.matches(name)).count()
+            }
+            Self::MultiGlob(paths) => paths
+                .iter()
+                .filter(|path| path.file_name().and_then(|n| n.to_str()).is_some())
+                .count(),
+        }
+    }
+
+    fn contains_name(&self, needle: &str) -> bool {
+        match self {
+            Self::ExactFound(name) => name == needle,
+            Self::ExactMissing => false,
+            Self::AllEntries(entries) => {
+                entries.binary_search_by(|s| s.as_str().cmp(needle)).is_ok()
+            }
+            Self::SingleGlob { entries, pattern } => {
+                pattern.matches(needle)
+                    && entries.binary_search_by(|s| s.as_str().cmp(needle)).is_ok()
+            }
+            Self::MultiGlob(paths) => paths
+                .iter()
+                .filter_map(|path| path.file_name())
+                .filter_map(|name| name.to_str())
+                .any(|name| name == needle),
+        }
+    }
+}
+
+fn eval_str_expr<'a>(
+    expr: &'a Expression,
+    context: &'a EvalContext<'a>,
+    message: &str,
+) -> Result<Cow<'a, str>> {
+    if let Some(borrowed) = eval_borrowed_str(expr, context) {
+        return Ok(borrowed);
+    }
+    match evaluate_impl(expr, context)? {
+        Value::String(s) => Ok(Cow::Owned(s)),
+        _ => Err(anyhow::anyhow!("{message}")),
+    }
+}
+
+fn resolve_find_dir<'a>(raw_dir: &'a str, context: &EvalContext) -> Cow<'a, Path> {
+    let dir_path = Path::new(raw_dir);
+    match context.root_dir {
+        Some(root) if dir_path.is_relative() => Cow::Owned(root.join(dir_path)),
+        _ => Cow::Borrowed(dir_path),
+    }
 }
 
 /// Resolve the directory containing `path`, falling back to `.` when `path` is
@@ -373,7 +609,7 @@ pub(crate) fn call_function_impl(
                 "siblings" => {
                     expect_args(name, args, 1)?;
                     (
-                        parent_dir(context.path).to_path_buf(),
+                        Cow::Borrowed(parent_dir(context.path)),
                         string_arg(args, 0, "siblings() argument must be a string pattern")?,
                     )
                 }
@@ -386,42 +622,25 @@ pub(crate) fn call_function_impl(
                     if !context.path_is_dir() {
                         return Ok(Value::List(Vec::new()));
                     }
-                    (context.path.to_path_buf(), pattern)
+                    (Cow::Borrowed(context.path), pattern)
                 }
                 _ => {
                     expect_args(name, args, 2)?;
                     let raw_dir =
                         string_arg(args, 0, "find() first argument must be a directory path")?;
-                    let dir_path = Path::new(raw_dir);
-                    // Resolve relative paths against the linted root when run
-                    // via run_lint(), so `lintp /path/to/project` with
-                    // `find(".", ...)` searches that project rather than CWD.
-                    let resolved = match context.root_dir {
-                        Some(root) if dir_path.is_relative() => root.join(dir_path),
-                        _ => dir_path.to_path_buf(),
-                    };
                     (
-                        resolved,
+                        resolve_find_dir(raw_dir, context),
                         string_arg(args, 1, "find() second argument must be a string pattern")?,
                     )
                 }
             };
 
-            let values = match resolve_fs_match(&base, pattern, context)? {
-                FsMatch::ExactFound(name) => vec![Value::String(name)],
-                FsMatch::ExactMissing => Vec::new(),
-                FsMatch::SingleGlob { entries, pattern } => entries
-                    .iter()
-                    .filter(|name| pattern.matches(name))
-                    .map(|name| Value::String(name.clone()))
-                    .collect(),
-                FsMatch::MultiGlob(paths) => paths
-                    .iter()
-                    .filter_map(|path| path.file_name())
-                    .filter_map(|name| name.to_str())
-                    .map(|name| Value::String(name.to_string()))
-                    .collect(),
-            };
+            let fs_match = resolve_fs_match(&base, pattern, context)?;
+            let mut values = Vec::new();
+            fs_match.for_each_name(|item_name| {
+                values.push(Value::String(item_name.to_string()));
+                Ok(ControlFlow::Continue(()))
+            })?;
             Ok(Value::List(values))
         }
         "any" | "all" | "map" | "filter" => string_lambda_function(name, args, context),
@@ -468,6 +687,7 @@ fn exists_function(args: &[Value], context: &EvalContext) -> Result<Value> {
     let count = match resolve_fs_match(parent, pattern, context)? {
         FsMatch::ExactFound(_) => 1,
         FsMatch::ExactMissing => 0,
+        FsMatch::AllEntries(entries) => entries.len(),
         FsMatch::SingleGlob { entries, pattern } => {
             entries.iter().filter(|name| pattern.matches(name)).count()
         }

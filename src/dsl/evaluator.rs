@@ -1,6 +1,7 @@
 use anyhow::{Context as ErrorContext, Result};
 use glob::Pattern;
 use regex::Regex;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -10,6 +11,7 @@ use std::sync::OnceLock;
 
 use crate::dsl::ast::{BinaryOperator, Expression, StringTemplatePart, UnaryOperator};
 use crate::dsl::functions;
+use crate::util::forward_slashes_cow;
 
 /// Built-in naming-convention matchers available in every config without
 /// needing to copy-paste regexes under `custom-matchers:`. Any user-defined
@@ -55,6 +57,63 @@ pub fn builtin_matcher_names<'a>() -> impl Iterator<Item = &'a str> {
     BUILTIN_MATCHER_DEFS.iter().map(|(name, _)| *name)
 }
 
+/// Pure-ASCII byte validator for separated case conventions
+/// (`^[word]+(?:<sep>[word]+)*$`), equivalent to the regex definitions in
+/// `BUILTIN_MATCHER_DEFS` without regex-engine or allocation overhead.
+fn is_separated_ascii(s: &str, sep: u8, is_word: fn(u8) -> bool) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes[0] == sep || bytes[bytes.len() - 1] == sep {
+        return false;
+    }
+    let mut prev_sep = false;
+    for &b in bytes {
+        if b == sep {
+            if prev_sep {
+                return false;
+            }
+            prev_sep = true;
+        } else if is_word(b) {
+            prev_sep = false;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_lower_alnum(b: u8) -> bool {
+    b.is_ascii_lowercase() || b.is_ascii_digit()
+}
+
+fn is_upper_alnum(b: u8) -> bool {
+    b.is_ascii_uppercase() || b.is_ascii_digit()
+}
+
+/// Evaluate a built-in naming-convention matcher directly against a `&str`
+/// basename, returning `None` if `name` is not a built-in matcher.
+pub(crate) fn matches_builtin_case(name: &str, s: &str) -> Option<bool> {
+    let bytes = s.as_bytes();
+    let matched = match name {
+        "kebab-case" => is_separated_ascii(s, b'-', is_lower_alnum),
+        "snake-case" | "snake_case" => is_separated_ascii(s, b'_', is_lower_alnum),
+        "screaming-snake-case" | "SCREAMING_SNAKE_CASE" => {
+            is_separated_ascii(s, b'_', is_upper_alnum)
+        }
+        "dot-case" => is_separated_ascii(s, b'.', is_lower_alnum),
+        "flatcase" => !bytes.is_empty() && bytes.iter().copied().all(is_lower_alnum),
+        "camel-case" | "camelCase" => {
+            bytes.first().is_some_and(u8::is_ascii_lowercase)
+                && bytes.iter().all(u8::is_ascii_alphanumeric)
+        }
+        "pascal-case" | "PascalCase" => {
+            bytes.first().is_some_and(u8::is_ascii_uppercase)
+                && bytes.iter().all(u8::is_ascii_alphanumeric)
+        }
+        _ => return None,
+    };
+    Some(matched)
+}
+
 /// Built-in `(name, regex_pattern)` definitions, used by `--list-matchers`
 /// and `--init` convention detection.
 pub fn builtin_matcher_defs() -> &'static [(&'static str, &'static str)] {
@@ -87,9 +146,12 @@ pub fn suggest_case_rename(
         return None;
     }
 
-    let (_, pattern) = BUILTIN_MATCHER_DEFS
+    if !BUILTIN_MATCHER_DEFS
         .iter()
-        .find(|(name, _)| *name == matcher_name)?;
+        .any(|(name, _)| *name == matcher_name)
+    {
+        return None;
+    }
 
     let words = split_identifier_words(basename);
     if words.is_empty() {
@@ -150,7 +212,7 @@ pub fn suggest_case_rename(
         _ => return None,
     };
 
-    if suggested == basename || !Regex::new(pattern).is_ok_and(|re| re.is_match(&suggested)) {
+    if suggested == basename || matches_builtin_case(matcher_name, &suggested) != Some(true) {
         return None;
     }
 
@@ -272,7 +334,7 @@ pub(crate) type DirCache = RefCell<HashMap<PathBuf, Rc<[String]>>>;
 
 /// Cache of compiled `glob::Pattern` values shared across a lint run so
 /// `matches(s, "glob*")` and single-level glob filters compile each pattern once.
-pub(crate) type GlobCache = RefCell<HashMap<String, Pattern>>;
+pub(crate) type GlobCache = RefCell<HashMap<String, Rc<Pattern>>>;
 
 /// Everything an expression can see while it is being evaluated against one
 /// file or directory.
@@ -297,44 +359,117 @@ pub struct EvaluationContext<'a> {
     pub regex_cache: Option<&'a RegexCache>,
 }
 
+/// Convert `path` into a forward-slash string, borrowing with zero allocations
+/// on Unix when `path` is valid UTF-8 and contains no backslashes.
+pub(crate) fn path_to_forward_slashes(path: &Path) -> Cow<'_, str> {
+    match path.to_str() {
+        Some(s) => forward_slashes_cow(s),
+        None => Cow::Owned(crate::util::forward_slashes(&path.display().to_string())),
+    }
+}
+
+/// Directory nesting depth relative to the linted root:
+/// root entries (`README.md`, `src`) have depth `0`, `src/main.rs` has depth `1`, etc.
+pub(crate) fn compute_path_depth(rel_path: &Path) -> i64 {
+    let normal_count = rel_path
+        .components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .count();
+    i64::try_from(normal_count.saturating_sub(1)).unwrap_or(i64::MAX)
+}
+
 /// Borrowed variable lookup backing [`EvalContext`].
 ///
 /// The lint hot loop uses [`EvalVars::File`] to avoid allocating a `HashMap`
-/// (and five owned `String` keys/values) for every file and every lambda
-/// iteration, while external callers of [`evaluate`] pass [`EvalVars::Map`].
+/// (and owned `String` keys/values) for every file and every lambda iteration,
+/// computing `$PATH`, `$PARENT`, and `$DEPTH` lazily only when a rule reads
+/// them. External callers of [`evaluate`] pass [`EvalVars::Map`].
 #[derive(Copy, Clone)]
 pub(crate) enum EvalVars<'a> {
     File {
         name: &'a str,
-        path: &'a str,
-        parent: Option<&'a str>,
-        ext: &'a str,
         basename: &'a str,
-        depth: i64,
+        ext: &'a str,
+        eval_path: &'a Path,
+        rel_path: &'a Path,
     },
     Map(&'a HashMap<String, Value>),
 }
 
-impl EvalVars<'_> {
-    fn get(&self, name: &str) -> Option<Value> {
+/// Borrowed variable value returned by [`EvalVars::resolve`] so hot-path
+/// string predicates avoid allocating `Value::String`.
+pub(crate) enum VarRef<'a> {
+    Str(Cow<'a, str>),
+    Int(i64),
+    Value(&'a Value),
+}
+
+impl<'a> VarRef<'a> {
+    fn into_str(self) -> Option<Cow<'a, str>> {
+        match self {
+            Self::Str(s) => Some(s),
+            Self::Value(Value::String(s)) => Some(Cow::Borrowed(s.as_str())),
+            Self::Int(_) | Self::Value(_) => None,
+        }
+    }
+
+    fn into_value(self) -> Value {
+        match self {
+            Self::Str(s) => Value::String(s.into_owned()),
+            Self::Int(i) => Value::Integer(i),
+            Self::Value(v) => v.clone(),
+        }
+    }
+}
+
+impl<'a> EvalVars<'a> {
+    pub(crate) fn resolve(&self, name: &str) -> Option<VarRef<'a>> {
         match self {
             Self::File {
                 name: file_name,
-                path,
-                parent,
-                ext,
                 basename,
-                depth,
+                ext,
+                eval_path,
+                rel_path,
             } => match name {
-                "NAME" => Some(Value::String((*file_name).to_string())),
-                "PATH" => Some(Value::String((*path).to_string())),
-                "PARENT" => parent.map(|p| Value::String(p.to_string())),
-                "EXT" => Some(Value::String((*ext).to_string())),
-                "BASENAME" => Some(Value::String((*basename).to_string())),
-                "DEPTH" => Some(Value::Integer(*depth)),
+                "NAME" => Some(VarRef::Str(Cow::Borrowed(*file_name))),
+                "BASENAME" => Some(VarRef::Str(Cow::Borrowed(*basename))),
+                "EXT" => Some(VarRef::Str(Cow::Borrowed(*ext))),
+                "PATH" => Some(VarRef::Str(path_to_forward_slashes(eval_path))),
+                "PARENT" => eval_path
+                    .parent()
+                    .map(|p| VarRef::Str(path_to_forward_slashes(p))),
+                "DEPTH" => Some(VarRef::Int(compute_path_depth(rel_path))),
                 _ => None,
             },
-            Self::Map(map) => map.get(name).cloned(),
+            Self::Map(map) => map.get(name).map(VarRef::Value),
+        }
+    }
+}
+
+/// The value bound to `$item` inside `any()`, `all()`, `map()`, and `filter()`.
+///
+/// Storing a borrowed `&str` for directory-entry iterations lets `any(siblings("*"), ...)`
+/// short-circuit without allocating a `Vec<Value>` or cloning entry filenames.
+#[derive(Copy, Clone)]
+pub(crate) enum ItemContext<'a> {
+    Value(&'a Value),
+    Str(&'a str),
+}
+
+impl<'a> ItemContext<'a> {
+    fn as_str(self) -> Option<&'a str> {
+        match self {
+            Self::Value(Value::String(s)) => Some(s.as_str()),
+            Self::Value(_) => None,
+            Self::Str(s) => Some(s),
+        }
+    }
+
+    pub(crate) fn to_value(self) -> Value {
+        match self {
+            Self::Value(v) => v.clone(),
+            Self::Str(s) => Value::String(s.to_string()),
         }
     }
 }
@@ -350,7 +485,7 @@ pub(crate) struct EvalContext<'a> {
     pub is_dir: Option<bool>,
     pub root_dir: Option<&'a Path>,
     pub custom_matchers: &'a HashMap<String, Expression>,
-    pub item_context: Option<&'a Value>,
+    pub item_context: Option<ItemContext<'a>>,
     pub fs_cache: Option<&'a FsCache>,
     pub dir_cache: Option<&'a DirCache>,
     pub regex_cache: Option<&'a RegexCache>,
@@ -365,7 +500,7 @@ impl<'a> EvalContext<'a> {
             is_dir: None,
             root_dir: None,
             custom_matchers: ctx.custom_matchers,
-            item_context: ctx.item_context.as_ref(),
+            item_context: ctx.item_context.as_ref().map(ItemContext::Value),
             fs_cache: ctx.fs_cache,
             dir_cache: None,
             regex_cache: ctx.regex_cache,
@@ -373,16 +508,53 @@ impl<'a> EvalContext<'a> {
         }
     }
 
-    pub(crate) fn with_item(self, item: &'a Value) -> Self {
-        Self {
-            item_context: Some(item),
-            ..self
-        }
-    }
-
     pub(crate) fn path_is_dir(&self) -> bool {
         self.is_dir.unwrap_or_else(|| self.path.is_dir())
     }
+}
+
+/// Resolve an expression directly as a borrowed string when it is a string
+/// literal or a string-valued variable (`$BASENAME`, `$NAME`, `$item`, ...),
+/// avoiding `Value::String` heap allocations in hot-path predicates.
+pub(crate) fn eval_borrowed_str<'a>(
+    expr: &'a Expression,
+    context: &'a EvalContext<'a>,
+) -> Option<Cow<'a, str>> {
+    match expr {
+        Expression::StringLiteral(s) => Some(Cow::Borrowed(s.as_str())),
+        Expression::Variable(name) => {
+            if let Some(var) = context.vars.resolve(name) {
+                return var.into_str();
+            }
+            if name == "item" {
+                return context
+                    .item_context
+                    .and_then(ItemContext::as_str)
+                    .map(Cow::Borrowed);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Test `text` against a regex `pattern`, borrowing the compiled `Regex`
+/// directly from `regex_cache` without cloning it on cache hits.
+fn match_regex_cached(pattern: &str, text: &str, regex_cache: Option<&RegexCache>) -> Result<bool> {
+    if let Some(cache) = regex_cache {
+        if let Some(regex) = cache.borrow().get(pattern) {
+            return Ok(regex.is_match(text));
+        }
+    }
+
+    let regex = Regex::new(pattern).with_context(|| format!("Invalid regex pattern: {pattern}"))?;
+    let matched = regex.is_match(text);
+
+    if let Some(cache) = regex_cache {
+        cache.borrow_mut().insert(pattern.to_string(), regex);
+    }
+
+    Ok(matched)
 }
 
 /// Evaluates a parsed rule or custom-matcher expression against `context`.
@@ -420,6 +592,108 @@ fn compare_ordered(
     }
 }
 
+/// Zero-allocation fast paths for hot built-in function calls. Returns `None`
+/// to fall through to general argument evaluation and dispatch.
+fn try_eval_fast_call(
+    name: &str,
+    args: &[Expression],
+    context: &EvalContext,
+) -> Option<Result<Value>> {
+    match (name, args) {
+        // The collection functions take a lambda as their second argument.
+        // It must NOT be evaluated eagerly: `$item` is only bound while
+        // iterating, so the lambda is passed through as an expression.
+        ("any" | "all" | "map" | "filter", [collection_expr, lambda_expr]) => {
+            if let Expression::FunctionCall {
+                name: fs_name,
+                args: fs_args,
+            } = collection_expr
+            {
+                if matches!(fs_name.as_str(), "siblings" | "children" | "find") {
+                    return Some(functions::eval_fs_fast_op(
+                        functions::FsFastOp::Lambda {
+                            name,
+                            body: lambda_expr,
+                        },
+                        fs_name,
+                        fs_args,
+                        context,
+                    ));
+                }
+            }
+            let collection = match evaluate_impl(collection_expr, context) {
+                Ok(c) => c,
+                Err(e) => return Some(Err(e)),
+            };
+            Some(functions::call_lambda_function_impl(
+                name,
+                &collection,
+                lambda_expr,
+                context,
+            ))
+        }
+        ("matches", [text_expr, Expression::RegexLiteral(pattern)]) => {
+            let text = eval_borrowed_str(text_expr, context)?;
+            Some(match_regex_cached(pattern, &text, context.regex_cache).map(Value::Boolean))
+        }
+        ("matches", [text_expr, pat_expr]) => {
+            let text = eval_borrowed_str(text_expr, context)?;
+            let pat = eval_borrowed_str(pat_expr, context)?;
+            Some(functions::match_glob_cached(&pat, &text, context.glob_cache).map(Value::Boolean))
+        }
+        ("startsWith" | "endsWith" | "contains", [haystack_expr, needle_expr]) => {
+            let haystack = eval_borrowed_str(haystack_expr, context)?;
+            let needle = eval_borrowed_str(needle_expr, context)?;
+            let matched = match name {
+                "startsWith" => haystack.starts_with(needle.as_ref()),
+                "endsWith" => haystack.ends_with(needle.as_ref()),
+                _ => haystack.contains(needle.as_ref()),
+            };
+            Some(Ok(Value::Boolean(matched)))
+        }
+        (
+            "count",
+            [Expression::FunctionCall {
+                name: fs_name,
+                args: fs_args,
+            }],
+        ) if matches!(fs_name.as_str(), "siblings" | "children" | "find") => Some(
+            functions::eval_fs_fast_op(functions::FsFastOp::Count, fs_name, fs_args, context),
+        ),
+        ("count", [arg_expr]) => {
+            let text = eval_borrowed_str(arg_expr, context)?;
+            let count = i64::try_from(text.chars().count()).unwrap_or(i64::MAX);
+            Some(Ok(Value::Integer(count)))
+        }
+        (
+            "in",
+            [needle_expr, Expression::FunctionCall {
+                name: fs_name,
+                args: fs_args,
+            }],
+        ) if matches!(fs_name.as_str(), "siblings" | "children" | "find") => {
+            Some(functions::eval_fs_fast_op(
+                functions::FsFastOp::Contains(needle_expr),
+                fs_name,
+                fs_args,
+                context,
+            ))
+        }
+        ("in", [needle_expr, Expression::ListLiteral(items)])
+            if items
+                .iter()
+                .all(|item| matches!(item, Expression::StringLiteral(_))) =>
+        {
+            let needle = eval_borrowed_str(needle_expr, context)?;
+            let found = items.iter().any(|item| {
+                matches!(item, Expression::StringLiteral(s) if s.as_str() == needle.as_ref())
+            });
+            Some(Ok(Value::Boolean(found)))
+        }
+        _ => None,
+    }
+}
+
 /// Implementation behind [`evaluate`]; kept separate (and anyhow-based)
 /// because it recurses into itself and into `dsl::functions`, where the
 /// surrounding `anyhow::Context` chaining is more convenient than
@@ -427,11 +701,11 @@ fn compare_ordered(
 pub(crate) fn evaluate_impl(expr: &Expression, context: &EvalContext) -> Result<Value> {
     match expr {
         Expression::Variable(name) => {
-            if let Some(value) = context.vars.get(name) {
-                Ok(value)
+            if let Some(var) = context.vars.resolve(name) {
+                Ok(var.into_value())
             } else if name == "item" {
                 if let Some(item) = context.item_context {
-                    Ok(item.clone())
+                    Ok(item.to_value())
                 } else {
                     Err(anyhow::anyhow!("Unknown variable: {name}"))
                 }
@@ -476,6 +750,27 @@ pub(crate) fn evaluate_impl(expr: &Expression, context: &EvalContext) -> Result<
         }
 
         Expression::BinaryOp { op, left, right } => {
+            // Zero-allocation fast path when both operands are borrowed strings
+            // (e.g. `$EXT == "ts"`, `$BASENAME != "index"`).
+            if !matches!(op, BinaryOperator::And | BinaryOperator::Or) {
+                if let (Some(l), Some(r)) = (
+                    eval_borrowed_str(left, context),
+                    eval_borrowed_str(right, context),
+                ) {
+                    let cmp = l.as_ref().cmp(r.as_ref());
+                    let matched = match op {
+                        BinaryOperator::Equal => cmp.is_eq(),
+                        BinaryOperator::NotEqual => cmp.is_ne(),
+                        BinaryOperator::LessThan => cmp.is_lt(),
+                        BinaryOperator::GreaterThan => cmp.is_gt(),
+                        BinaryOperator::LessThanOrEqual => cmp.is_le(),
+                        BinaryOperator::GreaterThanOrEqual => cmp.is_ge(),
+                        BinaryOperator::And | BinaryOperator::Or => unreachable!(),
+                    };
+                    return Ok(Value::Boolean(matched));
+                }
+            }
+
             let left_value = evaluate_impl(left, context)?;
 
             // Short-circuit evaluation for logical operators
@@ -563,30 +858,49 @@ pub(crate) fn evaluate_impl(expr: &Expression, context: &EvalContext) -> Result<
         }
 
         Expression::FunctionCall { name, args } => {
-            // The collection functions take a lambda as their second argument.
-            // It must NOT be evaluated eagerly: `$item` is only bound while
-            // iterating, so the lambda is passed through as an expression.
-            if matches!(name.as_str(), "any" | "all" | "map" | "filter") && args.len() == 2 {
-                let collection = evaluate_impl(&args[0], context)?;
-                return functions::call_lambda_function_impl(name, &collection, &args[1], context);
+            if let Some(fast) = try_eval_fast_call(name, args, context) {
+                return fast;
             }
 
-            let mut arg_values = Vec::new();
-
-            for arg in args {
-                let value = evaluate_impl(arg, context)?;
-                arg_values.push(value);
+            // Stack-allocate arguments for the common 0-3 arg functions so
+            // calling a built-in never heap-allocates a Vec<Value>.
+            match args.as_slice() {
+                [] => functions::call_function_impl(name, &[], context),
+                [a] => {
+                    let v0 = evaluate_impl(a, context)?;
+                    functions::call_function_impl(name, &[v0], context)
+                }
+                [a, b] => {
+                    let v0 = evaluate_impl(a, context)?;
+                    let v1 = evaluate_impl(b, context)?;
+                    functions::call_function_impl(name, &[v0, v1], context)
+                }
+                [a, b, c] => {
+                    let v0 = evaluate_impl(a, context)?;
+                    let v1 = evaluate_impl(b, context)?;
+                    let v2 = evaluate_impl(c, context)?;
+                    functions::call_function_impl(name, &[v0, v1, v2], context)
+                }
+                _ => {
+                    let mut arg_values = Vec::with_capacity(args.len());
+                    for arg in args {
+                        arg_values.push(evaluate_impl(arg, context)?);
+                    }
+                    functions::call_function_impl(name, &arg_values, context)
+                }
             }
-
-            functions::call_function_impl(name, &arg_values, context)
         }
 
         Expression::Reference(name) => {
-            if let Some(expr) = context
-                .custom_matchers
-                .get(name)
-                .or_else(|| builtin_matcher(name))
-            {
+            if let Some(expr) = context.custom_matchers.get(name) {
+                return evaluate_impl(expr, context);
+            }
+            if let Some(basename) = context.vars.resolve("BASENAME").and_then(VarRef::into_str) {
+                if let Some(matched) = matches_builtin_case(name, &basename) {
+                    return Ok(Value::Boolean(matched));
+                }
+            }
+            if let Some(expr) = builtin_matcher(name) {
                 evaluate_impl(expr, context)
             } else {
                 Err(anyhow::anyhow!("Unknown reference: {name}"))
@@ -684,5 +998,56 @@ mod tests {
         let second = evaluate(&expr, &context).unwrap();
         assert!(matches!(second, Value::Regex(_)));
         assert_eq!(regex_cache.borrow().len(), 1);
+    }
+
+    /// Every pure-ASCII built-in case validator must agree 100% with the
+    /// canonical regex in `BUILTIN_MATCHER_DEFS` across normal and edge inputs.
+    #[test]
+    fn test_matches_builtin_case_parity_with_regex_defs() {
+        let samples = [
+            "",
+            "a",
+            "A",
+            "0",
+            "foo",
+            "FOO",
+            "foo-bar",
+            "foo-bar-2",
+            "-foo",
+            "foo-",
+            "foo--bar",
+            "foo_bar",
+            "foo_bar_2",
+            "_foo",
+            "foo_",
+            "foo__bar",
+            "FOO_BAR",
+            "FOO_BAR_2",
+            "FOO__BAR",
+            "fooBar",
+            "fooBar2",
+            "FooBar",
+            "FooBar2",
+            "flat123",
+            "foo.bar",
+            "foo.bar.2",
+            ".foo",
+            "foo.",
+            "foo..bar",
+            "café",
+            "foo bar",
+        ];
+
+        for &(name, pattern) in BUILTIN_MATCHER_DEFS {
+            let re = Regex::new(pattern).unwrap();
+            for sample in samples {
+                assert_eq!(
+                    matches_builtin_case(name, sample),
+                    Some(re.is_match(sample)),
+                    "mismatch for matcher '{name}' on sample {sample:?}"
+                );
+            }
+        }
+        assert_eq!(matches_builtin_case("unknown-matcher", "foo"), None);
     }
 }

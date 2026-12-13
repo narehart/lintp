@@ -780,16 +780,17 @@ fn run() -> Result<CliOutcome> {
     };
 
     let started = Instant::now();
-    let (raw_results, stats) = lint::run_lint_with_stats(
+    let (raw_results, stats) = run_lint_maybe_stats(
         &root,
         &lint_targets,
         &config,
-        &lint::LintOptions {
+        lint::LintOptions {
             respect_gitignore: cli.respect_gitignore,
             recurse_dirs: !is_git_mode,
             verbose: false,
             extra_ignore: cli.extra_ignore,
         },
+        cli.stats,
     )?;
     let elapsed = started.elapsed();
 
@@ -852,7 +853,7 @@ fn run() -> Result<CliOutcome> {
                 elapsed: Some(elapsed),
                 deny_warnings: cli.deny_warnings,
                 baseline: baseline_summary,
-                stats: cli.stats.then_some(&stats),
+                stats: stats.as_ref(),
             },
         )?
     };
@@ -1334,22 +1335,39 @@ fn collect_config_stamps(paths: &[PathBuf]) -> Vec<(PathBuf, Option<Vec<u8>>)> {
     stamps
 }
 
+fn run_lint_maybe_stats(
+    root: &Path,
+    targets: &[PathBuf],
+    cfg: &config::ParsedConfig,
+    options: lint::LintOptions,
+    collect_stats: bool,
+) -> Result<(Vec<lint::LintResult>, Option<lint::LintStats>)> {
+    if collect_stats {
+        let (results, stats) = lint::run_lint_with_stats(root, targets, cfg, &options)?;
+        Ok((results, Some(stats)))
+    } else {
+        let results = lint::run_lint_with_options(root, targets, cfg, options)?;
+        Ok((results, None))
+    }
+}
+
 fn execute_watch_pass(
     opts: &WatchOptions,
     cfg: &config::ParsedConfig,
     out: &mut impl Write,
 ) -> Result<bool> {
     let started = Instant::now();
-    let (raw_results, stats) = lint::run_lint_with_stats(
+    let (raw_results, stats) = run_lint_maybe_stats(
         &opts.root,
         &opts.targets,
         cfg,
-        &lint::LintOptions {
+        lint::LintOptions {
             respect_gitignore: opts.respect_gitignore,
             recurse_dirs: true,
             verbose: false,
             extra_ignore: opts.extra_ignore.clone(),
         },
+        opts.stats,
     )?;
     let elapsed = started.elapsed();
 
@@ -1375,7 +1393,7 @@ fn execute_watch_pass(
                 elapsed: Some(elapsed),
                 deny_warnings: opts.deny_warnings,
                 baseline: baseline_summary,
-                stats: opts.stats.then_some(&stats),
+                stats: stats.as_ref(),
             },
         )?
     };
@@ -1423,15 +1441,12 @@ where
     };
     let mut config_files = watched_config_paths(&opts.config_path, current_config.as_ref());
     let mut last_config_stamps = collect_config_stamps(&config_files);
-    let mut last_entries = current_config.as_ref().map_or_else(Vec::new, |cfg| {
-        lint::collect_watched_entries_with_ignores(
-            &opts.root,
-            &opts.targets,
-            cfg,
-            opts.respect_gitignore,
-            &opts.extra_ignore,
-        )
+    let mut watch_matcher = current_config.as_ref().and_then(|cfg| {
+        lint::WatchMatcher::new(&opts.root, cfg, opts.respect_gitignore, &opts.extra_ignore).ok()
     });
+    let mut last_entries = watch_matcher
+        .as_mut()
+        .map_or_else(Vec::new, |m| m.collect_entries(&opts.root, &opts.targets));
 
     let mut last_passed = match current_config.as_ref() {
         Some(cfg) => execute_watch_pass(opts, cfg, out)?,
@@ -1467,13 +1482,16 @@ where
                 Ok(cfg) => {
                     config_files = watched_config_paths(&opts.config_path, Some(&cfg));
                     last_config_stamps = collect_config_stamps(&config_files);
-                    last_entries = lint::collect_watched_entries_with_ignores(
+                    watch_matcher = lint::WatchMatcher::new(
                         &opts.root,
-                        &opts.targets,
                         &cfg,
                         opts.respect_gitignore,
                         &opts.extra_ignore,
-                    );
+                    )
+                    .ok();
+                    last_entries = watch_matcher
+                        .as_mut()
+                        .map_or_else(Vec::new, |m| m.collect_entries(&opts.root, &opts.targets));
                     if !opts.quiet && opts.format == Format::Human {
                         writeln!(out, "\n{}", "— Config reloaded —".dimmed())?;
                     }
@@ -1482,6 +1500,7 @@ where
                 }
                 Err(err) => {
                     current_config = None;
+                    watch_matcher = None;
                     last_passed = false;
                     if !opts.quiet {
                         writeln!(err_out, "{} {err}", "error:".red().bold())?;
@@ -1494,13 +1513,9 @@ where
         }
 
         if let Some(cfg) = current_config.as_ref() {
-            let next_entries = lint::collect_watched_entries_with_ignores(
-                &opts.root,
-                &opts.targets,
-                cfg,
-                opts.respect_gitignore,
-                &opts.extra_ignore,
-            );
+            let next_entries = watch_matcher
+                .as_mut()
+                .map_or_else(Vec::new, |m| m.collect_entries(&opts.root, &opts.targets));
             if next_entries != last_entries {
                 last_entries = next_entries;
                 if !opts.quiet && opts.format == Format::Human {

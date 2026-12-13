@@ -1,43 +1,89 @@
 //! `.gitignore` and `.git/info/exclude` matching with nested directory
 //! support, `!` negation, trailing `/` directory-only rules, and `**` globs.
 
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::util::forward_slashes_cow;
 
-/// A single parsed rule from a `.gitignore` or `.git/info/exclude` file.
-struct GitignoreRule {
-    regex: Regex,
+/// Metadata for a single parsed rule from a `.gitignore` or `.git/info/exclude` file.
+struct GitignoreRuleMeta {
     negated: bool,
     dir_only: bool,
     label: String,
+}
+
+/// All rules from one `.gitignore` (or `.git/info/exclude`) file compiled into
+/// a single [`RegexSet`] so each path is scanned in one linear pass regardless
+/// of how many patterns the file contains.
+struct CompiledGitignoreFile {
+    set: RegexSet,
+    rules: Vec<GitignoreRuleMeta>,
+}
+
+impl CompiledGitignoreFile {
+    /// Return the last rule in this file that matches `normalized` and applies
+    /// to `is_dir`, or `None` if no rule in this file affects the outcome.
+    fn last_effective_rule(&self, normalized: &str, is_dir: bool) -> Option<&GitignoreRuleMeta> {
+        let matches = self.set.matches(normalized);
+        if !matches.matched_any() {
+            return None;
+        }
+        matches
+            .iter()
+            .filter_map(|idx| {
+                let rule = &self.rules[idx];
+                (!rule.dir_only || is_dir).then_some(rule)
+            })
+            .next_back()
+    }
 }
 
 /// Lazily loads and evaluates `.git/info/exclude` plus `<root>/.gitignore` and
 /// any nested `<dir>/.gitignore` files beneath `root`.
 pub(crate) struct GitignoreMatcher {
     root: PathBuf,
-    exclude_rules: Vec<GitignoreRule>,
+    exclude_rules: Option<CompiledGitignoreFile>,
     /// Cache keyed by directory path relative to `root` (`""` for root).
-    dir_rules: RefCell<HashMap<PathBuf, Vec<GitignoreRule>>>,
+    dir_rules: RefCell<HashMap<PathBuf, Option<CompiledGitignoreFile>>>,
+    /// On-disk gitignore/exclude files that were actually read, used by
+    /// `--watch` to detect edits without reloading every poll tick.
+    loaded_files: RefCell<Vec<PathBuf>>,
 }
 
 impl GitignoreMatcher {
     /// Build a matcher rooted at `root`. Only `.git/info/exclude` is read up
     /// front; `.gitignore` files are loaded lazily per directory and cached.
     pub(crate) fn new(root: &Path) -> Self {
-        let exclude_rules = find_git_info_exclude(root)
-            .and_then(|p| std::fs::read_to_string(&p).ok())
-            .map(|contents| parse_gitignore_rules(&contents, ".git/info/exclude"))
-            .unwrap_or_default();
+        let mut loaded_files = Vec::new();
+        let exclude_rules = find_git_info_exclude(root).and_then(|p| {
+            let contents = std::fs::read_to_string(&p).ok()?;
+            loaded_files.push(p);
+            parse_gitignore_file(&contents, ".git/info/exclude")
+        });
 
         Self {
             root: root.to_path_buf(),
             exclude_rules,
             dir_rules: RefCell::new(HashMap::new()),
+            loaded_files: RefCell::new(loaded_files),
+        }
+    }
+
+    /// Snapshot of all `.git/info/exclude` and `.gitignore` files loaded so far.
+    pub(crate) fn loaded_files(&self) -> Vec<PathBuf> {
+        self.loaded_files.borrow().clone()
+    }
+
+    /// Fast boolean check for the directory walker hot loop (avoids cloning
+    /// rule label strings).
+    pub(crate) fn is_ignored(&self, rel_path: &Path, is_dir: bool, check_ancestors: bool) -> bool {
+        if check_ancestors {
+            check_ancestors_any(rel_path, is_dir, |p, d| self.is_ignored_single(p, d))
+        } else {
+            self.is_ignored_single(rel_path, is_dir)
         }
     }
 
@@ -74,47 +120,94 @@ impl GitignoreMatcher {
         }
     }
 
+    fn is_ignored_single(&self, rel_path: &Path, is_dir: bool) -> bool {
+        let mut ignored = false;
+        self.eval_single_rules(rel_path, is_dir, &mut |rule| {
+            ignored = !rule.negated;
+        });
+        ignored
+    }
+
     /// Evaluate all applicable `.git/info/exclude` and `.gitignore` files
     /// from outermost (`root`) to innermost (`rel_path.parent()`) against one
     /// path, letting later positive/negated rules override earlier ones.
     fn eval_single(&self, rel_path: &Path, is_dir: bool) -> Option<String> {
-        let mut matched: Option<String> = None;
-
-        // 1. `.git/info/exclude` applies relative to `root` (lowest precedence).
-        apply_rules(&self.exclude_rules, rel_path, is_dir, &mut matched);
-
-        // 2. `.gitignore` files from `root` down to `rel_path`'s parent dir.
-        let parent = rel_path.parent().unwrap_or(Path::new(""));
-        let mut dirs: Vec<&Path> = parent.ancestors().collect();
-        dirs.reverse();
-
-        for dir in dirs {
-            self.ensure_dir_loaded(dir);
-            let sub_rel = if dir.as_os_str().is_empty() {
-                rel_path
-            } else if let Ok(stripped) = rel_path.strip_prefix(dir) {
-                stripped
-            } else {
-                continue;
-            };
-            let cache = self.dir_rules.borrow();
-            if let Some(rules) = cache.get(dir) {
-                apply_rules(rules, sub_rel, is_dir, &mut matched);
-            }
-        }
-
+        let mut matched = None;
+        self.eval_single_rules(rel_path, is_dir, &mut |rule| {
+            matched = (!rule.negated).then(|| rule.label.clone());
+        });
         matched
     }
 
-    fn ensure_dir_loaded(&self, rel_dir: &Path) {
-        if self.dir_rules.borrow().contains_key(rel_dir) {
-            return;
+    fn eval_single_rules(
+        &self,
+        rel_path: &Path,
+        is_dir: bool,
+        on_rule: &mut impl FnMut(&GitignoreRuleMeta),
+    ) {
+        // 1. `.git/info/exclude` applies relative to `root` (lowest precedence).
+        if let Some(ref exclude) = self.exclude_rules {
+            apply_file_rule(exclude, rel_path, is_dir, on_rule);
         }
+
+        // 2. `.gitignore` files from `root` down to `rel_path`'s parent dir.
+        let parent = rel_path.parent().unwrap_or(Path::new(""));
+        self.apply_dir_chain(parent, rel_path, &mut |file, sub_rel| {
+            apply_file_rule(file, sub_rel, is_dir, on_rule);
+        });
+    }
+
+    /// Walk directories from `""` (root) down to `dir` on the stack (zero heap
+    /// allocations), invoking `on_file` for each directory that has compiled
+    /// `.gitignore` rules.
+    fn apply_dir_chain(
+        &self,
+        dir: &Path,
+        rel_path: &Path,
+        on_file: &mut impl FnMut(&CompiledGitignoreFile, &Path),
+    ) {
+        if !dir.as_os_str().is_empty() {
+            let parent = dir.parent().unwrap_or(Path::new(""));
+            self.apply_dir_chain(parent, rel_path, on_file);
+        }
+
+        let sub_rel = if dir.as_os_str().is_empty() {
+            rel_path
+        } else if let Ok(stripped) = rel_path.strip_prefix(dir) {
+            stripped
+        } else {
+            return;
+        };
+
+        // Fast path: single RefCell borrow + HashMap lookup on cache hit.
+        {
+            let cache = self.dir_rules.borrow();
+            if let Some(entry) = cache.get(dir) {
+                if let Some(file) = entry {
+                    on_file(file, sub_rel);
+                }
+                return;
+            }
+        }
+
+        let loaded = self.load_dir_gitignore(dir);
+        if let Some(ref file) = loaded {
+            on_file(file, sub_rel);
+        }
+        self.dir_rules
+            .borrow_mut()
+            .insert(dir.to_path_buf(), loaded);
+    }
+
+    fn load_dir_gitignore(&self, rel_dir: &Path) -> Option<CompiledGitignoreFile> {
         let gitignore_path = if rel_dir.as_os_str().is_empty() {
             self.root.join(".gitignore")
         } else {
             self.root.join(rel_dir).join(".gitignore")
         };
+        let contents = std::fs::read_to_string(&gitignore_path).ok()?;
+        self.loaded_files.borrow_mut().push(gitignore_path);
+
         let source_label = if rel_dir.as_os_str().is_empty() {
             ".gitignore".to_string()
         } else {
@@ -122,39 +215,34 @@ impl GitignoreMatcher {
             format!("{}/.gitignore", forward_slashes_cow(&rel_str))
         };
 
-        let rules = std::fs::read_to_string(&gitignore_path)
-            .ok()
-            .map(|contents| parse_gitignore_rules(&contents, &source_label))
-            .unwrap_or_default();
-
-        self.dir_rules
-            .borrow_mut()
-            .insert(rel_dir.to_path_buf(), rules);
+        parse_gitignore_file(&contents, &source_label)
     }
 }
 
-fn apply_rules(
-    rules: &[GitignoreRule],
+/// Check `rel_path` and its ancestor directories top-down without allocating a `Vec<&Path>`.
+fn check_ancestors_any(
+    rel_path: &Path,
+    is_dir: bool,
+    predicate: impl Fn(&Path, bool) -> bool + Copy,
+) -> bool {
+    if let Some(parent) = rel_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if check_ancestors_any(parent, true, predicate) {
+            return true;
+        }
+    }
+    predicate(rel_path, is_dir)
+}
+
+fn apply_file_rule(
+    file: &CompiledGitignoreFile,
     rel_to_base: &Path,
     is_dir: bool,
-    matched: &mut Option<String>,
+    on_rule: &mut impl FnMut(&GitignoreRuleMeta),
 ) {
-    if rules.is_empty() {
-        return;
-    }
     let rel_str = rel_to_base.to_string_lossy();
     let normalized = forward_slashes_cow(&rel_str);
-    for rule in rules {
-        if rule.dir_only && !is_dir {
-            continue;
-        }
-        if rule.regex.is_match(&normalized) {
-            if rule.negated {
-                *matched = None;
-            } else {
-                *matched = Some(rule.label.clone());
-            }
-        }
+    if let Some(rule) = file.last_effective_rule(&normalized, is_dir) {
+        on_rule(rule);
     }
 }
 
@@ -189,21 +277,45 @@ fn find_git_info_exclude(root: &Path) -> Option<PathBuf> {
     None
 }
 
-fn parse_gitignore_rules(contents: &str, source_label: &str) -> Vec<GitignoreRule> {
-    contents
-        .lines()
-        .filter_map(|line| parse_gitignore_line(line, source_label))
-        .collect()
+fn parse_gitignore_file(contents: &str, source_label: &str) -> Option<CompiledGitignoreFile> {
+    let mut patterns = Vec::new();
+    let mut rules = Vec::new();
+    for line in contents.lines() {
+        if let Some((pattern, meta)) = parse_gitignore_line(line, source_label) {
+            patterns.push(pattern);
+            rules.push(meta);
+        }
+    }
+    if rules.is_empty() {
+        return None;
+    }
+    if let Ok(set) = RegexSet::new(&patterns) {
+        return Some(CompiledGitignoreFile { set, rules });
+    }
+    // Fallback: filter out any individually invalid regexes before building the set.
+    let mut valid_patterns = Vec::with_capacity(patterns.len());
+    let mut valid_rules = Vec::with_capacity(rules.len());
+    for (pat, meta) in patterns.into_iter().zip(rules) {
+        if Regex::new(&pat).is_ok() {
+            valid_patterns.push(pat);
+            valid_rules.push(meta);
+        }
+    }
+    let set = RegexSet::new(&valid_patterns).ok()?;
+    (!valid_rules.is_empty()).then_some(CompiledGitignoreFile {
+        set,
+        rules: valid_rules,
+    })
 }
 
-fn parse_gitignore_line(raw_line: &str, source_label: &str) -> Option<GitignoreRule> {
+fn parse_gitignore_line(raw_line: &str, source_label: &str) -> Option<(String, GitignoreRuleMeta)> {
     let line = strip_unescaped_trailing_spaces(raw_line.trim_end_matches('\r'));
     if line.is_empty() || line.starts_with('#') {
         return None;
     }
 
-    let raw_trimmed = line.clone();
-    let mut pattern = line.as_str();
+    let raw_trimmed = line;
+    let mut pattern = line;
     let negated = if let Some(rest) = pattern.strip_prefix('!') {
         pattern = rest;
         true
@@ -242,18 +354,18 @@ fn parse_gitignore_line(raw_line: &str, source_label: &str) -> Option<GitignoreR
     }
 
     let regex_src = gitignore_glob_to_regex(body, anchored);
-    let regex = Regex::new(&regex_src).ok()?;
-
-    Some(GitignoreRule {
-        regex,
-        negated,
-        dir_only,
-        label: format!("{source_label}: {raw_trimmed}"),
-    })
+    Some((
+        regex_src,
+        GitignoreRuleMeta {
+            negated,
+            dir_only,
+            label: format!("{source_label}: {raw_trimmed}"),
+        },
+    ))
 }
 
 /// Remove trailing unescaped spaces per gitignore rules (`foo\ ` keeps the space).
-fn strip_unescaped_trailing_spaces(line: &str) -> String {
+fn strip_unescaped_trailing_spaces(line: &str) -> &str {
     let bytes = line.as_bytes();
     let mut end = bytes.len();
     while end > 0 && bytes[end - 1] == b' ' {
@@ -269,7 +381,7 @@ fn strip_unescaped_trailing_spaces(line: &str) -> String {
         }
         end -= 1;
     }
-    line[..end].to_string()
+    &line[..end]
 }
 
 /// Convert a gitignore glob body (without leading/trailing `/`) into a regex.
