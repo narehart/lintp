@@ -1050,4 +1050,35 @@ mod tests {
         }
         assert_eq!(matches_builtin_case("unknown-matcher", "foo"), None);
     }
+
+    #[test]
+    fn test_count_fast_path_counts_unicode_chars_not_bytes() {
+        let path = Path::new("/tmp/café.js");
+        let custom_matchers = HashMap::new();
+        let mut variables = HashMap::new();
+        variables.insert("BASENAME".to_string(), Value::String("café".to_string()));
+        let context = EvaluationContext {
+            variables,
+            path,
+            custom_matchers: &custom_matchers,
+            item_context: None,
+            fs_cache: None,
+            regex_cache: None,
+        };
+
+        let literal_call = Expression::FunctionCall {
+            name: "count".to_string(),
+            args: vec![Expression::StringLiteral("café".to_string())],
+        };
+        assert_eq!(
+            evaluate(&literal_call, &context).unwrap(),
+            Value::Integer(4)
+        );
+
+        let var_call = Expression::FunctionCall {
+            name: "count".to_string(),
+            args: vec![Expression::Variable("BASENAME".to_string())],
+        };
+        assert_eq!(evaluate(&var_call, &context).unwrap(), Value::Integer(4));
+    }
 }
