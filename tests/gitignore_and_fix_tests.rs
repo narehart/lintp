@@ -678,3 +678,89 @@ lintp:
 
     Ok(())
 }
+
+#[test]
+fn test_watch_matcher_caches_and_refreshes_on_gitignore_change() -> Result<()> {
+    let temp = tempdir()?;
+    let root = temp.path();
+    fs::write(root.join(".gitignore"), "*.tmp\n")?;
+    fs::write(root.join("keep.ts"), "")?;
+    fs::write(root.join("skip.tmp"), "")?;
+    fs::write(root.join("extra.bak"), "")?;
+
+    let config = load_yaml(
+        root,
+        r#"
+lintp:
+  respect-gitignore: true
+  config:
+    .ts: "kebab-case"
+  ignore:
+    - lintp.yml
+"#,
+    )?;
+
+    let targets = vec![root.to_path_buf()];
+    let mut matcher = lintp::lint::WatchMatcher::new(root, &config, true, &[])?;
+
+    let first = matcher.collect_entries(root, &targets);
+    assert!(first.iter().any(|(p, _)| p.ends_with("keep.ts")));
+    assert!(first.iter().any(|(p, _)| p.ends_with("extra.bak")));
+    assert!(!first.iter().any(|(p, _)| p.ends_with("skip.tmp")));
+
+    // Second tick reuses cached matchers and produces identical entries.
+    let second = matcher.collect_entries(root, &targets);
+    assert_eq!(first, second);
+
+    // Editing `.gitignore` changes its size/mtime, forcing an automatic refresh.
+    fs::write(root.join(".gitignore"), "*.tmp\n*.bak\n")?;
+    let third = matcher.collect_entries(root, &targets);
+    assert!(third.iter().any(|(p, _)| p.ends_with("keep.ts")));
+    assert!(!third.iter().any(|(p, _)| p.ends_with("extra.bak")));
+    assert!(!third.iter().any(|(p, _)| p.ends_with("skip.tmp")));
+
+    Ok(())
+}
+
+#[test]
+fn test_fast_path_collection_and_string_rules_parity() -> Result<()> {
+    let temp = tempdir()?;
+    let root = temp.path();
+    fs::create_dir_all(root.join("comp/sub"))?;
+    fs::write(root.join("comp/button.ts"), "")?;
+    fs::write(root.join("comp/button.test.ts"), "")?;
+    fs::write(root.join("comp/notes.txt"), "")?;
+    fs::write(root.join("comp/sub/nested.ts"), "")?;
+
+    let config = load_yaml(
+        root,
+        r#"
+lintp:
+  config:
+    .ts: 'kebab-case && count(siblings("*")) >= 3 && in("button.test.ts", siblings("*.ts")) && any(siblings("*"), endsWith($item, ".test.ts")) && all(siblings("*.ts"), contains($item, "button")) && count(map(siblings("*.ts"), lower($item))) == 2 && count(filter(siblings("*"), startsWith($item, "button"))) == 2 && in($NAME, ["button.ts", "nested.ts"])'
+    .test.ts: 'count(siblings("button.ts")) == 1 && count(siblings("missing.ts")) == 0 && count(find("comp", "**/*.ts")) == 3 && in("nested.ts", find("comp", "**/*.ts")) && any(find("comp", "**/*.ts"), $item == "nested.ts") && !in(42, siblings("*"))'
+    .txt: 'count($BASENAME) == 5 && $BASENAME >= "a" && $BASENAME <= "z" && matches($NAME, "*.txt")'
+    .dir: 'count(children("*")) >= 1 && any(children("*"), endsWith($item, ".ts"))'
+  ignore:
+    - lintp.yml
+"#,
+    )?;
+
+    let results = run_lint(root, &config, false)?;
+    let failures: Vec<_> = results
+        .iter()
+        .filter(|r| matches!(r, LintResult::Failure { .. }))
+        .collect();
+    // `comp/sub/nested.ts` does not have `button.test.ts` as a sibling, while
+    // `comp/button.ts`, `comp/button.test.ts`, `comp/notes.txt`, `comp`, and `comp/sub` pass.
+    assert_eq!(
+        failures.len(),
+        1,
+        "expected only comp/sub/nested.ts to fail, got: {failures:?}"
+    );
+    assert!(matches!(
+        failures[0],
+        LintResult::Failure { path, .. } if path.ends_with("nested.ts")
+    ));
+    Ok(())
+}

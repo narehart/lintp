@@ -10,12 +10,11 @@ use walkdir::WalkDir;
 use crate::config::{ParsedConfig, RuleEntry, Severity};
 use crate::dsl::ast::{BinaryOperator, Expression};
 use crate::dsl::evaluator::{
-    builtin_matcher, evaluate_impl, suggest_case_rename, DirCache, EvalContext, EvalVars, FsCache,
-    GlobCache, RegexCache, Value,
+    builtin_matcher, compute_path_depth, evaluate_impl, path_to_forward_slashes,
+    suggest_case_rename, DirCache, EvalContext, EvalVars, FsCache, GlobCache, RegexCache, Value,
 };
 use crate::dsl::parser::parse_expression;
 use crate::gitignore::GitignoreMatcher;
-use crate::util::forward_slashes_cow;
 
 type Res<T> = std::result::Result<T, crate::Error>;
 
@@ -204,6 +203,9 @@ pub struct LintStats {
 struct IgnoreRule {
     pattern: Pattern,
     anchored: bool,
+    /// True when the raw pattern is a bare literal filename (no path separators
+    /// or glob metacharacters), allowing direct `==` checks instead of glob matching.
+    literal_name: bool,
 }
 
 fn compile_ignore_rules<'a>(
@@ -212,9 +214,14 @@ fn compile_ignore_rules<'a>(
     patterns
         .map(|raw| {
             Pattern::new(raw)
-                .map(|pattern| IgnoreRule {
-                    anchored: raw.contains('/'),
-                    pattern,
+                .map(|pattern| {
+                    let anchored = raw.contains('/');
+                    let literal_name = !anchored && !raw.contains(['\\', '*', '?', '[']);
+                    IgnoreRule {
+                        pattern,
+                        anchored,
+                        literal_name,
+                    }
                 })
                 .map_err(|e| crate::Error::Glob {
                     kind: "ignore pattern",
@@ -225,52 +232,87 @@ fn compile_ignore_rules<'a>(
         .collect()
 }
 
-/// Compiled ignore and path-scope patterns prepared once per run.
-struct CompiledMatchers<'a> {
+/// A single configured rule paired with its pre-compiled per-rule `ignore:` globs.
+struct CompiledRuleEntry<'a> {
+    key: &'a str,
+    entry: &'a RuleEntry,
     ignore: Vec<IgnoreRule>,
-    gitignore: Option<GitignoreMatcher>,
-    path_rules: Vec<(Pattern, &'a HashMap<String, RuleEntry>)>,
 }
 
-impl<'a> CompiledMatchers<'a> {
+/// Pre-indexed rule map for O(1) lookup of `.dir`, `.*`, and standard
+/// single-dot extensions (`.rs`, `.ts`, ...) plus length-sorted compound
+/// suffixes (`.test.ts`, `.d.ts`) so the first match is always the longest.
+struct CompiledRuleSet<'a> {
+    dir_rule: Option<CompiledRuleEntry<'a>>,
+    wildcard_rule: Option<CompiledRuleEntry<'a>>,
+    /// Single-dot extension rules keyed by the extension without leading `.`.
+    single_ext: HashMap<&'a str, CompiledRuleEntry<'a>>,
+    /// Compound suffix or non-extension rules, sorted descending by key length.
+    compound_suffixes: Vec<CompiledRuleEntry<'a>>,
+}
+
+impl<'a> CompiledRuleSet<'a> {
+    fn compile(rules: &'a HashMap<String, RuleEntry>) -> std::result::Result<Self, crate::Error> {
+        let mut dir_rule = None;
+        let mut wildcard_rule = None;
+        let mut single_ext = HashMap::new();
+        let mut compound_suffixes = Vec::new();
+
+        for (key, entry) in rules {
+            let compiled = CompiledRuleEntry {
+                key: key.as_str(),
+                entry,
+                ignore: compile_ignore_rules(entry.ignore.iter())?,
+            };
+            if key == ".dir" {
+                dir_rule = Some(compiled);
+            } else if key == ".*" {
+                wildcard_rule = Some(compiled);
+            } else if let Some(ext) = key.strip_prefix('.') {
+                if !ext.is_empty() && !ext.contains('.') {
+                    single_ext.insert(ext, compiled);
+                } else {
+                    compound_suffixes.push(compiled);
+                }
+            }
+        }
+
+        // Longest suffix first so the first matching compound suffix wins.
+        compound_suffixes.sort_by(|a, b| b.key.len().cmp(&a.key.len()).then(a.key.cmp(b.key)));
+
+        Ok(Self {
+            dir_rule,
+            wildcard_rule,
+            single_ext,
+            compound_suffixes,
+        })
+    }
+}
+
+/// Compiled ignore rules and optional `.gitignore` matcher shared by full lint
+/// runs and `--watch` polling.
+struct IgnoreFilter {
+    ignore: Vec<IgnoreRule>,
+    gitignore: Option<GitignoreMatcher>,
+}
+
+impl IgnoreFilter {
     fn compile(
-        config: &'a ParsedConfig,
+        config: &ParsedConfig,
         gitignore_root: Option<&Path>,
         extra_ignore: &[String],
     ) -> std::result::Result<Self, crate::Error> {
         let ignore = compile_ignore_rules(config.raw.lintp.ignore.iter().chain(extra_ignore))?;
-
         let gitignore = gitignore_root.map(GitignoreMatcher::new);
+        Ok(Self { ignore, gitignore })
+    }
 
-        let mut path_rules: Vec<(Pattern, &HashMap<String, RuleEntry>)> = config
-            .raw
-            .lintp
-            .config
-            .path_rules
-            .iter()
-            .map(|(glob_pattern, pattern_rules)| {
-                Pattern::new(glob_pattern)
-                    .map(|pattern| (pattern, pattern_rules))
-                    .map_err(|e| crate::Error::Glob {
-                        kind: "path-rule glob",
-                        pattern: glob_pattern.clone(),
-                        source: e,
-                    })
-            })
-            .collect::<std::result::Result<Vec<_>, crate::Error>>()?;
-
-        // Overlapping scopes merge in order, later entries overwriting earlier
-        // ones, so sort ascending by specificity (pattern length, then text):
-        // when both src/* and src/ui/* match, src/ui/* wins — deterministically.
-        path_rules.sort_by(|(a, _), (b, _)| {
-            (a.as_str().len(), a.as_str()).cmp(&(b.as_str().len(), b.as_str()))
-        });
-
-        Ok(Self {
-            ignore,
-            gitignore,
-            path_rules,
-        })
+    fn is_ignored(&self, rel_path: &Path, is_dir: bool, check_ancestors: bool) -> bool {
+        first_matching_ignore(rel_path, &self.ignore, check_ancestors).is_some()
+            || self
+                .gitignore
+                .as_ref()
+                .is_some_and(|gi| gi.is_ignored(rel_path, is_dir, check_ancestors))
     }
 
     fn first_matching_ignore(
@@ -288,13 +330,58 @@ impl<'a> CompiledMatchers<'a> {
     }
 }
 
+/// Compiled ignore, rule-index, and path-scope patterns prepared once per run.
+struct CompiledMatchers<'a> {
+    ignores: IgnoreFilter,
+    global_rules: CompiledRuleSet<'a>,
+    path_rules: Vec<(&'a str, Pattern, CompiledRuleSet<'a>)>,
+}
+
+impl<'a> CompiledMatchers<'a> {
+    fn compile(
+        config: &'a ParsedConfig,
+        gitignore_root: Option<&Path>,
+        extra_ignore: &[String],
+    ) -> std::result::Result<Self, crate::Error> {
+        let ignores = IgnoreFilter::compile(config, gitignore_root, extra_ignore)?;
+        let global_rules = CompiledRuleSet::compile(&config.raw.lintp.config.global_rules)?;
+
+        let mut path_rules: Vec<(&'a str, Pattern, CompiledRuleSet<'a>)> = config
+            .raw
+            .lintp
+            .config
+            .path_rules
+            .iter()
+            .map(|(glob_pattern, pattern_rules)| {
+                let pattern = Pattern::new(glob_pattern).map_err(|e| crate::Error::Glob {
+                    kind: "path-rule glob",
+                    pattern: glob_pattern.clone(),
+                    source: e,
+                })?;
+                let compiled_rules = CompiledRuleSet::compile(pattern_rules)?;
+                Ok((glob_pattern.as_str(), pattern, compiled_rules))
+            })
+            .collect::<std::result::Result<Vec<_>, crate::Error>>()?;
+
+        // Overlapping scopes merge in order, later entries overwriting earlier
+        // ones, so sort ascending by specificity (pattern length, then text):
+        // when both src/* and src/ui/* match, src/ui/* wins — deterministically.
+        path_rules.sort_by(|(a, _, _), (b, _, _)| (a.len(), *a).cmp(&(b.len(), *b)));
+
+        Ok(Self {
+            ignores,
+            global_rules,
+            path_rules,
+        })
+    }
+}
+
 /// Caches threaded through an entire lint run so repeated work — parsing a
 /// rule string, compiling a regex or glob, reading a directory — happens
 /// once per distinct input rather than once per file visited.
 struct LintCaches<'a> {
     preparsed_rules: &'a HashMap<String, Expression>,
     lazy_rules: HashMap<String, Expression>,
-    rule_ignores: HashMap<Vec<String>, Vec<IgnoreRule>>,
     fs: FsCache,
     dirs: DirCache,
     regex: RegexCache,
@@ -306,28 +393,11 @@ impl<'a> LintCaches<'a> {
         Self {
             preparsed_rules,
             lazy_rules: HashMap::new(),
-            rule_ignores: HashMap::new(),
             fs: FsCache::default(),
             dirs: DirCache::default(),
             regex: RegexCache::default(),
             globs: GlobCache::default(),
         }
-    }
-
-    fn first_rule_ignore(
-        &mut self,
-        rel_path: &Path,
-        patterns: &[String],
-    ) -> std::result::Result<Option<String>, crate::Error> {
-        if patterns.is_empty() {
-            return Ok(None);
-        }
-        if !self.rule_ignores.contains_key(patterns) {
-            let compiled = compile_ignore_rules(patterns.iter())?;
-            self.rule_ignores.insert(patterns.to_vec(), compiled);
-        }
-        let compiled = &self.rule_ignores[patterns];
-        Ok(first_matching_ignore(rel_path, compiled, true).map(|p| p.as_str().to_string()))
     }
 
     fn ensure_rule_parsed(&mut self, rule_str: &str) -> Result<()> {
@@ -344,6 +414,31 @@ impl<'a> LintCaches<'a> {
         self.preparsed_rules
             .get(rule_str)
             .unwrap_or_else(|| &self.lazy_rules[rule_str])
+    }
+}
+
+/// Zero-allocation per-rule stats accumulator keyed by borrowed `(scope, key)`
+/// pairs during the walk; formatted into `BTreeMap<String, RuleStats>` once at
+/// the end when `--stats` is requested.
+#[derive(Default)]
+struct StatsAccumulator<'a> {
+    total_visited: usize,
+    unmatched: usize,
+    by_rule: HashMap<(Option<&'a str>, &'a str), RuleStats>,
+}
+
+impl StatsAccumulator<'_> {
+    fn into_lint_stats(self) -> LintStats {
+        let by_rule = self
+            .by_rule
+            .into_iter()
+            .map(|((scope, key), stat)| (format_rule_label(scope, key), stat))
+            .collect();
+        LintStats {
+            total_visited: self.total_visited,
+            unmatched: self.unmatched,
+            by_rule,
+        }
     }
 }
 
@@ -454,7 +549,7 @@ pub fn run_lint_with_options(
     config: &ParsedConfig,
     options: LintOptions,
 ) -> Res<Vec<LintResult>> {
-    run_lint_with_stats(root, targets, config, &options).map(|(results, _)| results)
+    run_lint_core(root, targets, config, &options, None)
 }
 
 fn format_rule_label(scope: Option<&str>, rule_key: &str) -> String {
@@ -476,12 +571,23 @@ pub fn run_lint_with_stats(
     config: &ParsedConfig,
     options: &LintOptions,
 ) -> std::result::Result<(Vec<LintResult>, LintStats), crate::Error> {
+    let mut stats = StatsAccumulator::default();
+    let results = run_lint_core(root, targets, config, options, Some(&mut stats))?;
+    Ok((results, stats.into_lint_stats()))
+}
+
+fn run_lint_core<'a>(
+    root: &Path,
+    targets: &[PathBuf],
+    config: &'a ParsedConfig,
+    options: &LintOptions,
+    mut stats: Option<&mut StatsAccumulator<'a>>,
+) -> std::result::Result<Vec<LintResult>, crate::Error> {
     let gitignore_root =
         (options.respect_gitignore || config.raw.lintp.respect_gitignore).then_some(root);
     let compiled = CompiledMatchers::compile(config, gitignore_root, &options.extra_ignore)?;
     let mut caches = LintCaches::new(&config.parsed_rules);
     let mut results = Vec::new();
-    let mut stats = LintStats::default();
     let verbose = options.verbose;
     let recurse_dirs = options.recurse_dirs;
 
@@ -508,17 +614,14 @@ pub fn run_lint_with_stats(
         if !recurse_dirs || !is_dir {
             let name = path_file_name(target)?;
             let rel_path = compute_rel_path(root, target);
-            if compiled
-                .first_matching_ignore(&rel_path, is_dir, true)
-                .is_some()
-            {
+            if compiled.ignores.is_ignored(&rel_path, is_dir, true) {
                 continue;
             }
             if verbose {
                 println!("Checking: {}", rel_path.display());
             }
             let eval_path = normalize_eval_path(target, &rel_path);
-            if let Some(result) = check_single_path(
+            match check_single_path(
                 target,
                 &eval_path,
                 &rel_path,
@@ -526,11 +629,13 @@ pub fn run_lint_with_stats(
                 is_dir,
                 root,
                 config,
-                &compiled.path_rules,
+                &compiled,
                 &mut caches,
-                &mut stats,
+                stats.as_deref_mut(),
             )? {
-                results.push(result);
+                Some(PathOutcome::Success) => results.push(LintResult::Success(target.clone())),
+                Some(PathOutcome::Failure(failure)) => results.push(failure),
+                None => {}
             }
             continue;
         }
@@ -551,9 +656,7 @@ pub fn run_lint_with_stats(
                 let rel = compute_rel_path(walk_anchor, e.path());
                 let entry_is_dir =
                     e.file_type().is_dir() || (e.path_is_symlink() && e.path().is_dir());
-                compiled
-                    .first_matching_ignore(&rel, entry_is_dir, false)
-                    .is_none()
+                !compiled.ignores.is_ignored(&rel, entry_is_dir, false)
             })
         {
             let entry = match entry {
@@ -571,36 +674,41 @@ pub fn run_lint_with_stats(
                     continue;
                 }
             };
-            let path = entry.path();
-            let rel_path = compute_rel_path(walk_anchor, path);
+            let outcome = {
+                let path = entry.path();
+                let rel_path = compute_rel_path(walk_anchor, path);
 
-            if verbose {
-                println!("Checking: {}", rel_path.display());
-            }
+                if verbose {
+                    println!("Checking: {}", rel_path.display());
+                }
 
-            let name = path_file_name(path)?;
-            let entry_is_dir =
-                entry.file_type().is_dir() || (entry.path_is_symlink() && entry.path().is_dir());
-            let eval_path = normalize_eval_path(path, &rel_path);
+                let name = entry.file_name().to_string_lossy();
+                let entry_is_dir = entry.file_type().is_dir()
+                    || (entry.path_is_symlink() && entry.path().is_dir());
+                let eval_path = normalize_eval_path(path, &rel_path);
 
-            if let Some(result) = check_single_path(
-                path,
-                &eval_path,
-                &rel_path,
-                &name,
-                entry_is_dir,
-                walk_anchor,
-                config,
-                &compiled.path_rules,
-                &mut caches,
-                &mut stats,
-            )? {
-                results.push(result);
+                check_single_path(
+                    path,
+                    &eval_path,
+                    &rel_path,
+                    &name,
+                    entry_is_dir,
+                    walk_anchor,
+                    config,
+                    &compiled,
+                    &mut caches,
+                    stats.as_deref_mut(),
+                )?
+            };
+            match outcome {
+                Some(PathOutcome::Success) => results.push(LintResult::Success(entry.into_path())),
+                Some(PathOutcome::Failure(failure)) => results.push(failure),
+                None => {}
             }
         }
     }
 
-    Ok((results, stats))
+    Ok(results)
 }
 
 /// Explain how a single `target` path (under `root`) is handled by `config`:
@@ -654,19 +762,24 @@ pub fn explain_path_with_ignores(
     let exists = target.exists();
     let is_dir = target.is_dir();
 
-    let ignored_by = compiled.first_matching_ignore(&rel_path, is_dir, true);
+    let ignored_by = compiled
+        .ignores
+        .first_matching_ignore(&rel_path, is_dir, true);
 
-    let extracted = ExtractedVars::from_path(&eval_path, &rel_path);
+    let (basename, ext) = split_stem_and_ext(&name);
+    let path_str = path_to_forward_slashes(&eval_path);
+    let parent_str = eval_path.parent().map(path_to_forward_slashes);
+    let depth = compute_path_depth(&rel_path);
     let variables = vec![
         ("NAME", name.to_string()),
-        ("BASENAME", extracted.basename.to_string()),
-        ("EXT", extracted.ext.to_string()),
-        ("PATH", extracted.path.to_string()),
+        ("BASENAME", basename.to_string()),
+        ("EXT", ext.to_string()),
+        ("PATH", path_str.into_owned()),
         (
             "PARENT",
-            extracted.parent.as_deref().unwrap_or("").to_string(),
+            parent_str.map_or_else(String::new, Cow::into_owned),
         ),
-        ("DEPTH", extracted.depth.to_string()),
+        ("DEPTH", depth.to_string()),
     ];
 
     if ignored_by.is_some() {
@@ -685,24 +798,18 @@ pub fn explain_path_with_ignores(
         });
     }
 
-    let matched = find_matching_rule(
-        &rel_path,
-        &name,
-        is_dir,
-        &config.raw.lintp.config.global_rules,
-        &compiled.path_rules,
-    );
+    let matched = find_matching_rule(&rel_path, &name, is_dir, &compiled);
 
-    if let Some((scope, key, entry)) = matched {
-        if let Some(pat) = caches.first_rule_ignore(&rel_path, &entry.ignore)? {
+    if let Some((scope, compiled_entry)) = matched {
+        if let Some(pat) = first_matching_ignore(&rel_path, &compiled_entry.ignore, true) {
             return Ok(PathExplanation {
                 path: target.to_path_buf(),
                 exists,
                 is_dir,
-                ignored_by: Some(format!("{pat} (rule '{key}')")),
+                ignored_by: Some(format!("{} (rule '{}')", pat.as_str(), compiled_entry.key)),
                 matched_scope: scope.map(ToString::to_string),
-                rule_key: Some(key.to_string()),
-                rule_expr: Some(entry.rule.clone()),
+                rule_key: Some(compiled_entry.key.to_string()),
+                rule_expr: Some(compiled_entry.entry.rule.clone()),
                 variables,
                 matcher_traces: Vec::new(),
                 suggestion: None,
@@ -712,7 +819,7 @@ pub fn explain_path_with_ignores(
     }
 
     let (matched_scope, rule_key, rule_expr, matcher_traces, suggestion, result) =
-        if let Some((scope, key, entry)) = matched {
+        if let Some((scope, compiled_entry)) = matched {
             let (eval_result, suggestion, traces) = evaluate_rule_entry(
                 target,
                 &eval_path,
@@ -721,10 +828,10 @@ pub fn explain_path_with_ignores(
                 is_dir,
                 root,
                 scope,
-                key,
-                entry,
+                compiled_entry.key,
+                compiled_entry.entry,
                 config,
-                &compiled.path_rules,
+                &compiled,
                 true,
                 &mut caches,
             )
@@ -732,8 +839,8 @@ pub fn explain_path_with_ignores(
 
             (
                 scope.map(ToString::to_string),
-                Some(key.to_string()),
-                Some(entry.rule.clone()),
+                Some(compiled_entry.key.to_string()),
+                Some(compiled_entry.entry.rule.clone()),
                 traces,
                 suggestion,
                 Some(eval_result),
@@ -769,6 +876,11 @@ pub fn explain_path_with_ignores(
 /// identically across full-tree walks, single-file runs, and `--explain`.
 fn normalize_eval_path<'a>(path: &'a Path, rel_path: &Path) -> Cow<'a, Path> {
     if path.is_relative() && !path.starts_with("..") && !rel_path.as_os_str().is_empty() {
+        // Avoid allocating a new PathBuf on every entry when `WalkDir::new(".")`
+        // already produced `./<rel_path>`.
+        if path.strip_prefix(".") == Ok(rel_path) {
+            return Cow::Borrowed(path);
+        }
         Cow::Owned(Path::new(".").join(rel_path))
     } else {
         Cow::Borrowed(path)
@@ -803,20 +915,21 @@ fn canonicalize_preserving_leaf(path: &Path) -> std::io::Result<PathBuf> {
     path.canonicalize()
 }
 
-/// Compute `path` relative to `root` without a leading `./`, falling back to
-/// canonicalized prefix stripping when `root` and `path` mix absolute and
-/// relative representations (e.g. discovered `/repo/lintp.yml` + `src/a.rs`).
-fn compute_rel_path(root: &Path, path: &Path) -> PathBuf {
+/// Compute `path` relative to `root` without a leading `./`, borrowing with
+/// zero allocations in the common case and falling back to canonicalized prefix
+/// stripping when `root` and `path` mix absolute and relative representations
+/// (e.g. discovered `/repo/lintp.yml` + `src/a.rs`).
+fn compute_rel_path<'a>(root: &Path, path: &'a Path) -> Cow<'a, Path> {
     if let Ok(rel) = path.strip_prefix(root) {
-        return rel.to_path_buf();
+        return Cow::Borrowed(rel);
     }
     if let (Ok(abs_root), Ok(abs_path)) = (root.canonicalize(), canonicalize_preserving_leaf(path))
     {
         if let Ok(rel) = abs_path.strip_prefix(&abs_root) {
-            return rel.to_path_buf();
+            return Cow::Owned(rel.to_path_buf());
         }
     }
-    path.strip_prefix(".").unwrap_or(path).to_path_buf()
+    Cow::Borrowed(path.strip_prefix(".").unwrap_or(path))
 }
 
 fn path_file_name(path: &Path) -> std::result::Result<Cow<'_, str>, crate::Error> {
@@ -827,8 +940,32 @@ fn path_file_name(path: &Path) -> std::result::Result<Cow<'_, str>, crate::Error
         })
 }
 
+fn match_ignore_candidate<'a>(
+    candidate: &Path,
+    ignore_rules: &'a [IgnoreRule],
+) -> Option<&'a Pattern> {
+    let file_name = candidate.file_name().map(|n| n.to_string_lossy());
+    for rule in ignore_rules {
+        if rule.literal_name {
+            if file_name.as_deref() == Some(rule.pattern.as_str()) {
+                return Some(&rule.pattern);
+            }
+            continue;
+        }
+        if rule.pattern.matches_path(candidate)
+            || (!rule.anchored
+                && file_name
+                    .as_deref()
+                    .is_some_and(|name| rule.pattern.matches(name)))
+        {
+            return Some(&rule.pattern);
+        }
+    }
+    None
+}
+
 /// Returns the first ignore pattern matching `rel_path` (or any non-empty
-/// ancestor prefix when `check_ancestors` is true).
+/// ancestor prefix when `check_ancestors` is true), with zero heap allocations.
 ///
 /// Unanchored patterns without a `/` (like `node_modules` or `.DS_Store`) match
 /// against the entry's filename anywhere in the tree as well as at the root;
@@ -838,115 +975,122 @@ fn first_matching_ignore<'a>(
     ignore_rules: &'a [IgnoreRule],
     check_ancestors: bool,
 ) -> Option<&'a Pattern> {
-    let candidates: Vec<&Path> = if check_ancestors {
-        rel_path
-            .ancestors()
-            .filter(|p| !p.as_os_str().is_empty())
-            .collect()
-    } else {
-        vec![rel_path]
-    };
-
-    for candidate in candidates {
-        let file_name = candidate.file_name().map(|n| n.to_string_lossy());
-        for rule in ignore_rules {
-            if rule.pattern.matches_path(candidate)
-                || (!rule.anchored
-                    && file_name
-                        .as_deref()
-                        .is_some_and(|name| rule.pattern.matches(name)))
-            {
-                return Some(&rule.pattern);
+    if ignore_rules.is_empty() {
+        return None;
+    }
+    if check_ancestors {
+        for candidate in rel_path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            if let Some(pat) = match_ignore_candidate(candidate, ignore_rules) {
+                return Some(pat);
             }
         }
+        None
+    } else {
+        match_ignore_candidate(rel_path, ignore_rules)
     }
-
-    None
 }
 
-/// Resolve the winning `(scope, rule_key, rule_entry)` for a single path
-/// without allocating a per-file `HashMap`.
-fn find_matching_rule<'a>(
+/// Resolve the winning `(scope, compiled_rule_entry)` for a single path in O(1)
+/// for standard single-dot extensions and with early-exit length-sorted matching
+/// for compound suffixes.
+fn find_matching_rule<'a, 'b>(
     rel_path: &Path,
     name: &str,
     is_dir: bool,
-    global_rules: &'a HashMap<String, RuleEntry>,
-    path_rule_patterns: &'a [(Pattern, &'a HashMap<String, RuleEntry>)],
-) -> Option<(Option<&'a str>, &'a str, &'a RuleEntry)> {
+    compiled: &'b CompiledMatchers<'a>,
+) -> Option<(Option<&'a str>, &'b CompiledRuleEntry<'a>)> {
     if is_dir {
-        let mut matched = global_rules.get(".dir").map(|e| (None, ".dir", e));
-        for (pattern, rules) in path_rule_patterns {
+        let mut matched = compiled.global_rules.dir_rule.as_ref().map(|e| (None, e));
+        for &(scope, ref pattern, ref rules) in &compiled.path_rules {
             if pattern.matches_path(rel_path) {
-                if let Some(entry) = rules.get(".dir") {
-                    matched = Some((Some(pattern.as_str()), ".dir", entry));
+                if let Some(ref entry) = rules.dir_rule {
+                    matched = Some((Some(scope), entry));
                 }
             }
         }
         return matched;
     }
 
-    let mut best_suffix: Option<(Option<&'a str>, &'a str, &'a RuleEntry)> = None;
-    let mut wildcard: Option<(Option<&'a str>, &'a RuleEntry)> = None;
+    let last_ext = name.rsplit_once('.').map(|(_, ext)| ext);
+    let mut best_suffix: Option<(Option<&'a str>, &'b CompiledRuleEntry<'a>)> = None;
+    let mut wildcard: Option<(Option<&'a str>, &'b CompiledRuleEntry<'a>)> = None;
 
-    let mut consider = |scope: Option<&'a str>, rules: &'a HashMap<String, RuleEntry>| {
-        if let Some(entry) = rules.get(".*") {
+    let mut consider = |scope: Option<&'a str>, rules: &'b CompiledRuleSet<'a>| {
+        if let Some(ref entry) = rules.wildcard_rule {
             wildcard = Some((scope, entry));
         }
-        for (key, entry) in rules {
-            if key.starts_with('.')
-                && key != ".dir"
-                && key != ".*"
-                && name.ends_with(key.as_str())
-                && best_suffix.is_none_or(|(_, best_key, _)| key.len() >= best_key.len())
-            {
-                best_suffix = Some((scope, key.as_str(), entry));
+        // Compound suffixes are sorted descending by key length, so the first
+        // match is the longest compound suffix in this scope.
+        for candidate in &rules.compound_suffixes {
+            if best_suffix.is_some_and(|(_, best)| candidate.key.len() < best.key.len()) {
+                break;
+            }
+            if name.ends_with(candidate.key) {
+                best_suffix = Some((scope, candidate));
+                break;
+            }
+        }
+        if let Some(ext) = last_ext {
+            if let Some(candidate) = rules.single_ext.get(ext) {
+                if best_suffix.is_none_or(|(_, best)| candidate.key.len() >= best.key.len()) {
+                    best_suffix = Some((scope, candidate));
+                }
             }
         }
     };
 
-    consider(None, global_rules);
-    for (pattern, rules) in path_rule_patterns {
+    consider(None, &compiled.global_rules);
+    for &(scope, ref pattern, ref rules) in &compiled.path_rules {
         if pattern.matches_path(rel_path) {
-            consider(Some(pattern.as_str()), rules);
+            consider(Some(scope), rules);
         }
     }
 
-    best_suffix.or_else(|| wildcard.map(|(scope, entry)| (scope, ".*", entry)))
+    best_suffix.or(wildcard)
+}
+
+/// Internal outcome of checking a single path, letting the `WalkDir` loop move
+/// `entry.into_path()` on passing files instead of cloning `PathBuf`.
+enum PathOutcome {
+    Success,
+    Failure(LintResult),
 }
 
 #[allow(clippy::too_many_arguments)]
-fn check_single_path(
+fn check_single_path<'a>(
     path: &Path,
     eval_path: &Path,
     rel_path: &Path,
     name: &str,
     is_dir: bool,
     root_dir: &Path,
-    config: &ParsedConfig,
-    path_rule_patterns: &[(Pattern, &HashMap<String, RuleEntry>)],
-    caches: &mut LintCaches,
-    stats: &mut LintStats,
-) -> std::result::Result<Option<LintResult>, crate::Error> {
-    stats.total_visited += 1;
+    config: &'a ParsedConfig,
+    compiled: &CompiledMatchers<'a>,
+    caches: &mut LintCaches<'a>,
+    mut stats: Option<&mut StatsAccumulator<'a>>,
+) -> std::result::Result<Option<PathOutcome>, crate::Error> {
+    if let Some(ref mut acc) = stats {
+        acc.total_visited += 1;
+    }
 
-    let Some((scope, rule_key, entry)) = find_matching_rule(
-        rel_path,
-        name,
-        is_dir,
-        &config.raw.lintp.config.global_rules,
-        path_rule_patterns,
-    ) else {
-        stats.unmatched += 1;
-        return Ok(Some(LintResult::Success(path.to_path_buf())));
+    let Some((scope, compiled_entry)) = find_matching_rule(rel_path, name, is_dir, compiled) else {
+        if let Some(ref mut acc) = stats {
+            acc.unmatched += 1;
+        }
+        return Ok(Some(PathOutcome::Success));
     };
 
-    let rule_label = format_rule_label(scope, rule_key);
-    if caches.first_rule_ignore(rel_path, &entry.ignore)?.is_some() {
-        stats.by_rule.entry(rule_label).or_default().ignored += 1;
+    if first_matching_ignore(rel_path, &compiled_entry.ignore, true).is_some() {
+        if let Some(ref mut acc) = stats {
+            acc.by_rule
+                .entry((scope, compiled_entry.key))
+                .or_default()
+                .ignored += 1;
+        }
         return Ok(None);
     }
 
-    let result = evaluate_rule_entry(
+    let outcome = evaluate_rule_entry_outcome(
         path,
         eval_path,
         rel_path,
@@ -954,85 +1098,55 @@ fn check_single_path(
         is_dir,
         root_dir,
         scope,
-        rule_key,
-        entry,
+        compiled_entry.key,
+        compiled_entry.entry,
         config,
-        path_rule_patterns,
+        compiled,
         false,
         caches,
     )
-    .map(|(result, _, _)| result)
+    .map(|(outcome, _, _)| outcome)
     .map_err(|e| crate::Error::Dsl(format!("{e:#}")))?;
 
-    let rule_stat = stats.by_rule.entry(rule_label).or_default();
-    rule_stat.matched += 1;
-    match &result {
-        LintResult::Success(_) => rule_stat.passed += 1,
-        LintResult::Failure {
-            severity: Severity::Error,
-            ..
-        } => rule_stat.failed += 1,
-        LintResult::Failure {
-            severity: Severity::Warn,
-            ..
-        } => rule_stat.warnings += 1,
+    if let Some(acc) = stats {
+        let rule_stat = acc.by_rule.entry((scope, compiled_entry.key)).or_default();
+        rule_stat.matched += 1;
+        match &outcome {
+            PathOutcome::Success => rule_stat.passed += 1,
+            PathOutcome::Failure(LintResult::Failure {
+                severity: Severity::Error,
+                ..
+            }) => rule_stat.failed += 1,
+            PathOutcome::Failure(LintResult::Failure {
+                severity: Severity::Warn,
+                ..
+            }) => rule_stat.warnings += 1,
+            PathOutcome::Failure(LintResult::Success(_)) => unreachable!(),
+        }
     }
 
-    Ok(Some(result))
+    Ok(Some(outcome))
 }
 
-/// Borrowed/owned path-derived strings for `EvalVars::File` — avoids allocating
-/// on Unix where paths are UTF-8 and contain no backslashes.
-struct ExtractedVars<'a> {
-    path: Cow<'a, str>,
-    parent: Option<Cow<'a, str>>,
-    ext: Cow<'a, str>,
-    basename: Cow<'a, str>,
-    depth: i64,
-}
-
-/// Directory nesting depth relative to the linted root:
-/// root entries (`README.md`, `src`) have depth `0`, `src/main.rs` has depth `1`, etc.
-fn compute_path_depth(rel_path: &Path) -> i64 {
-    let normal_count = rel_path
-        .components()
-        .filter(|c| matches!(c, std::path::Component::Normal(_)))
-        .count();
-    i64::try_from(normal_count.saturating_sub(1)).unwrap_or(i64::MAX)
-}
-
-impl<'a> ExtractedVars<'a> {
-    fn from_path(path: &'a Path, rel_path: &Path) -> Self {
-        let path_str = match path.to_str() {
-            Some(s) => forward_slashes_cow(s),
-            None => Cow::Owned(crate::util::forward_slashes(&path.display().to_string())),
-        };
-        let parent = path.parent().map(|p| match p.to_str() {
-            Some(s) => forward_slashes_cow(s),
-            None => Cow::Owned(crate::util::forward_slashes(&p.display().to_string())),
-        });
-        let ext = path
-            .extension()
-            .map_or(Cow::Borrowed(""), |e| e.to_string_lossy());
-        let basename = path
-            .file_stem()
-            .map_or(Cow::Borrowed(""), |s| s.to_string_lossy());
-        let depth = compute_path_depth(rel_path);
-
-        Self {
-            path: path_str,
-            parent,
-            ext,
-            basename,
-            depth,
-        }
+/// Split a UTF-8 filename into `(basename, ext)` matching `Path::file_stem` and
+/// `Path::extension` semantics without `OsStr` conversions or allocations.
+fn split_stem_and_ext(name: &str) -> (&str, &str) {
+    if name == ".." {
+        return (name, "");
+    }
+    match name.rsplit_once('.') {
+        Some((before, after)) if !before.is_empty() => (before, after),
+        _ => (name, ""),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn build_eval_context<'a>(
     name: &'a str,
-    extracted: &'a ExtractedVars<'a>,
+    basename: &'a str,
+    ext: &'a str,
+    eval_path: &'a Path,
+    rel_path: &'a Path,
     path: &'a Path,
     is_dir: bool,
     root_dir: &'a Path,
@@ -1042,11 +1156,10 @@ fn build_eval_context<'a>(
     EvalContext {
         vars: EvalVars::File {
             name,
-            path: &extracted.path,
-            parent: extracted.parent.as_deref(),
-            ext: &extracted.ext,
-            basename: &extracted.basename,
-            depth: extracted.depth,
+            basename,
+            ext,
+            eval_path,
+            rel_path,
         },
         path,
         is_dir: Some(is_dir),
@@ -1072,15 +1185,55 @@ fn evaluate_rule_entry(
     rule_key: &str,
     entry: &RuleEntry,
     config: &ParsedConfig,
-    path_rule_patterns: &[(Pattern, &HashMap<String, RuleEntry>)],
+    compiled: &CompiledMatchers,
     collect_traces: bool,
     caches: &mut LintCaches,
 ) -> Result<(LintResult, Option<String>, Vec<MatcherTrace>)> {
-    let extracted = ExtractedVars::from_path(eval_path, rel_path);
+    let (outcome, suggestion, traces) = evaluate_rule_entry_outcome(
+        path,
+        eval_path,
+        rel_path,
+        name,
+        is_dir,
+        root_dir,
+        scope,
+        rule_key,
+        entry,
+        config,
+        compiled,
+        collect_traces,
+        caches,
+    )?;
+    let result = match outcome {
+        PathOutcome::Success => LintResult::Success(path.to_path_buf()),
+        PathOutcome::Failure(failure) => failure,
+    };
+    Ok((result, suggestion, traces))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_rule_entry_outcome(
+    path: &Path,
+    eval_path: &Path,
+    rel_path: &Path,
+    name: &str,
+    is_dir: bool,
+    root_dir: &Path,
+    scope: Option<&str>,
+    rule_key: &str,
+    entry: &RuleEntry,
+    config: &ParsedConfig,
+    compiled: &CompiledMatchers,
+    collect_traces: bool,
+    caches: &mut LintCaches,
+) -> Result<(PathOutcome, Option<String>, Vec<MatcherTrace>)> {
+    let (basename, ext) = split_stem_and_ext(name);
     let rule_str = &entry.rule;
     caches.ensure_rule_parsed(rule_str)?;
     let rule_expr = caches.get_rule_expr(rule_str);
-    let context = build_eval_context(name, &extracted, path, is_dir, root_dir, config, caches);
+    let context = build_eval_context(
+        name, basename, ext, eval_path, rel_path, path, is_dir, root_dir, config, caches,
+    );
 
     let value = evaluate_impl(rule_expr, &context)
         .with_context(|| format!("Error evaluating rule '{rule_key}' on '{}'", path.display()))?;
@@ -1092,7 +1245,7 @@ fn evaluate_rule_entry(
     };
 
     match value {
-        Value::Boolean(true) => Ok((LintResult::Success(path.to_path_buf()), None, traces)),
+        Value::Boolean(true) => Ok((PathOutcome::Success, None, traces)),
         Value::Boolean(false) => {
             let mut message = match &entry.message {
                 Some(custom) => custom.clone(),
@@ -1102,23 +1255,11 @@ fn evaluate_rule_entry(
             if let Some(failed) = format_failed_conjuncts(&failed_exprs) {
                 let _ = write!(message, " (failed: {failed})");
             }
-            let raw_candidates = collect_rename_candidates(
-                rule_expr,
-                &failed_exprs,
-                &extracted.basename,
-                &extracted.ext,
-                is_dir,
-            );
+            let raw_candidates =
+                collect_rename_candidates(rule_expr, &failed_exprs, basename, ext, is_dir);
             let suggestion = raw_candidates.into_iter().find(|candidate| {
                 candidate_satisfies_config(
-                    path,
-                    eval_path,
-                    rel_path,
-                    candidate,
-                    is_dir,
-                    root_dir,
-                    config,
-                    path_rule_patterns,
+                    path, eval_path, rel_path, candidate, is_dir, root_dir, config, compiled,
                     caches,
                 )
             });
@@ -1126,20 +1267,20 @@ fn evaluate_rule_entry(
                 let _ = write!(message, " (e.g. {suggested})");
             }
             Ok((
-                LintResult::Failure {
+                PathOutcome::Failure(LintResult::Failure {
                     path: path.to_path_buf(),
                     rule: rule_key.to_string(),
                     scope: scope.map(ToString::to_string),
                     suggestion: suggestion.clone(),
                     severity: entry.severity,
                     message,
-                },
+                }),
                 suggestion,
                 traces,
             ))
         }
         other => Ok((
-            LintResult::Failure {
+            PathOutcome::Failure(LintResult::Failure {
                 path: path.to_path_buf(),
                 rule: rule_key.to_string(),
                 scope: scope.map(ToString::to_string),
@@ -1149,7 +1290,7 @@ fn evaluate_rule_entry(
                     "Rule did not evaluate to a boolean (got {}): {rule_str}",
                     other.describe()
                 ),
-            },
+            }),
             None,
             traces,
         )),
@@ -1283,20 +1424,17 @@ fn candidate_satisfies_config(
     is_dir: bool,
     root_dir: &Path,
     config: &ParsedConfig,
-    path_rule_patterns: &[(Pattern, &HashMap<String, RuleEntry>)],
+    compiled: &CompiledMatchers,
     caches: &mut LintCaches,
 ) -> bool {
     let candidate_rel = replace_file_name(rel_path, suggested_name);
-    let Some((_, _, entry)) = find_matching_rule(
-        &candidate_rel,
-        suggested_name,
-        is_dir,
-        &config.raw.lintp.config.global_rules,
-        path_rule_patterns,
-    ) else {
+    let Some((_, compiled_entry)) =
+        find_matching_rule(&candidate_rel, suggested_name, is_dir, compiled)
+    else {
         return true;
     };
 
+    let entry = compiled_entry.entry;
     if caches.ensure_rule_parsed(&entry.rule).is_err() {
         return false;
     }
@@ -1310,10 +1448,13 @@ fn candidate_satisfies_config(
         replace_file_name(path, suggested_name)
     };
     let candidate_eval = replace_file_name(eval_path, suggested_name);
-    let extracted = ExtractedVars::from_path(&candidate_eval, &candidate_rel);
+    let (basename, ext) = split_stem_and_ext(suggested_name);
     let context = build_eval_context(
         suggested_name,
-        &extracted,
+        basename,
+        ext,
+        &candidate_eval,
+        &candidate_rel,
         &candidate_path,
         is_dir,
         root_dir,
@@ -1435,31 +1576,99 @@ pub fn apply_fixes(results: &[LintResult], dry_run: bool) -> FixReport {
     }
 }
 
-/// Snapshot all non-ignored `(path, is_dir)` entries under `targets` for
-/// `--watch` change detection, honoring both `ignore:` and `.gitignore` so
-/// ignored trees (like `node_modules` or `target`) are never walked.
-pub fn collect_watched_entries(
-    root: &Path,
-    targets: &[PathBuf],
-    config: &ParsedConfig,
-    respect_gitignore: bool,
-) -> Vec<(PathBuf, bool)> {
-    collect_watched_entries_with_ignores(root, targets, config, respect_gitignore, &[])
+type FileStamp = Option<(Option<std::time::SystemTime>, u64)>;
+
+fn file_stamp(path: &Path) -> FileStamp {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
 }
 
-/// Like [`collect_watched_entries`], additionally honoring extra CLI `--ignore`
-/// glob patterns.
-pub fn collect_watched_entries_with_ignores(
+fn collect_file_stamps(paths: Vec<PathBuf>) -> Vec<(PathBuf, FileStamp)> {
+    paths
+        .into_iter()
+        .map(|p| {
+            let stamp = file_stamp(&p);
+            (p, stamp)
+        })
+        .collect()
+}
+
+/// Reusable ignore + `.gitignore` matcher for `--watch` polling loops.
+///
+/// Compiles `ignore:` globs once per config load and caches `.gitignore`
+/// matchers across poll ticks, automatically refreshing `.gitignore` rules only
+/// when a loaded `.gitignore` (or `.git/info/exclude`) file changes on disk.
+pub struct WatchMatcher {
+    ignores: IgnoreFilter,
+    gitignore_root: Option<PathBuf>,
+    gitignore_stamps: Vec<(PathBuf, FileStamp)>,
+}
+
+impl WatchMatcher {
+    /// Build a reusable watch matcher from `config`, `respect_gitignore`, and
+    /// extra CLI `--ignore` patterns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Glob`] if any ignore pattern fails to compile.
+    pub fn new(
+        root: &Path,
+        config: &ParsedConfig,
+        respect_gitignore: bool,
+        extra_ignore: &[String],
+    ) -> std::result::Result<Self, crate::Error> {
+        let use_gitignore = respect_gitignore || config.raw.lintp.respect_gitignore;
+        let gitignore_root = use_gitignore.then(|| root.to_path_buf());
+        let ignores = IgnoreFilter::compile(config, gitignore_root.as_deref(), extra_ignore)?;
+        let mut watcher = Self {
+            ignores,
+            gitignore_root,
+            gitignore_stamps: Vec::new(),
+        };
+        watcher.sync_loaded_gitignore_stamps();
+        Ok(watcher)
+    }
+
+    fn refresh_gitignore_if_stale(&mut self) {
+        let Some(ref gi_root) = self.gitignore_root else {
+            return;
+        };
+        if self
+            .gitignore_stamps
+            .iter()
+            .any(|(path, prev)| file_stamp(path) != *prev)
+        {
+            let fresh = GitignoreMatcher::new(gi_root);
+            self.gitignore_stamps = collect_file_stamps(fresh.loaded_files());
+            self.ignores.gitignore = Some(fresh);
+        }
+    }
+
+    fn sync_loaded_gitignore_stamps(&mut self) {
+        let Some(ref gi) = self.ignores.gitignore else {
+            return;
+        };
+        let files = gi.loaded_files();
+        if files.len() != self.gitignore_stamps.len() {
+            self.gitignore_stamps = collect_file_stamps(files);
+        }
+    }
+
+    /// Snapshot all non-ignored `(path, is_dir)` entries under `targets`.
+    #[must_use]
+    pub fn collect_entries(&mut self, root: &Path, targets: &[PathBuf]) -> Vec<(PathBuf, bool)> {
+        self.refresh_gitignore_if_stale();
+        let entries = walk_watched_entries(root, targets, &self.ignores);
+        self.sync_loaded_gitignore_stamps();
+        entries
+    }
+}
+
+fn walk_watched_entries(
     root: &Path,
     targets: &[PathBuf],
-    config: &ParsedConfig,
-    respect_gitignore: bool,
-    extra_ignore: &[String],
+    ignores: &IgnoreFilter,
 ) -> Vec<(PathBuf, bool)> {
-    let gitignore_root = (respect_gitignore || config.raw.lintp.respect_gitignore).then_some(root);
-    let Ok(compiled) = CompiledMatchers::compile(config, gitignore_root, extra_ignore) else {
-        return Vec::new();
-    };
     let mut entries = Vec::new();
     for target in targets {
         let Ok(meta) = std::fs::symlink_metadata(target) else {
@@ -1486,7 +1695,7 @@ pub fn collect_watched_entries_with_ignores(
             .filter_entry(|e| {
                 let rel = compute_rel_path(walk_anchor, e.path());
                 let dir = e.file_type().is_dir() || (e.path_is_symlink() && e.path().is_dir());
-                compiled.first_matching_ignore(&rel, dir, false).is_none()
+                !ignores.is_ignored(&rel, dir, false)
             })
             .flatten()
         {
@@ -1496,6 +1705,34 @@ pub fn collect_watched_entries_with_ignores(
         }
     }
     entries
+}
+
+/// Snapshot all non-ignored `(path, is_dir)` entries under `targets` for
+/// `--watch` change detection, honoring both `ignore:` and `.gitignore` so
+/// ignored trees (like `node_modules` or `target`) are never walked.
+pub fn collect_watched_entries(
+    root: &Path,
+    targets: &[PathBuf],
+    config: &ParsedConfig,
+    respect_gitignore: bool,
+) -> Vec<(PathBuf, bool)> {
+    collect_watched_entries_with_ignores(root, targets, config, respect_gitignore, &[])
+}
+
+/// Like [`collect_watched_entries`], additionally honoring extra CLI `--ignore`
+/// glob patterns.
+pub fn collect_watched_entries_with_ignores(
+    root: &Path,
+    targets: &[PathBuf],
+    config: &ParsedConfig,
+    respect_gitignore: bool,
+    extra_ignore: &[String],
+) -> Vec<(PathBuf, bool)> {
+    let gitignore_root = (respect_gitignore || config.raw.lintp.respect_gitignore).then_some(root);
+    let Ok(ignores) = IgnoreFilter::compile(config, gitignore_root, extra_ignore) else {
+        return Vec::new();
+    };
+    walk_watched_entries(root, targets, &ignores)
 }
 
 fn is_case_only_rename(from: &Path, to: &Path) -> bool {
