@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.15.2 (2026-12-13)
+
+## What's Changed
+* docs: refresh demo gif by @lintp-release-bot[bot] in https://github.com/narehart/lintp/pull/166
+
+
+**Full Changelog**: https://github.com/narehart/lintp/compare/v0.15.1...v0.15.2
+
 ## 0.15.1 (2026-12-13)
 
 ## What's Changed
