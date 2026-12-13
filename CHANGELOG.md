@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.15.4 (2026-12-13)
+
+## What's Changed
+* ci: trigger dependabot auto-merge via workflow_run instead of pull_request_target by @narehart in https://github.com/narehart/lintp/pull/172
+
+
+**Full Changelog**: https://github.com/narehart/lintp/compare/v0.15.3...v0.15.4
+
 ## 0.15.3 (2026-12-13)
 
 ## What's Changed
