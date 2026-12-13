@@ -574,7 +574,10 @@ Place shared matchers and defaults in a root base config, then extend it from in
 lintp:
   extends: ../../lintp.base.yml
   config:
-    .tsx: "pascal-case"
+    .tsx:
+      rule: "pascal-case"
+      ignore:
+        - "src/legacy/*"
     .ts:
       rule: "kebab-case && $DEPTH <= 5"
       severity: warn

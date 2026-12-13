@@ -24,6 +24,8 @@ const BUILTIN_MATCHER_DEFS: &[(&str, &str)] = &[
     ("PascalCase", "^[A-Z][a-zA-Z0-9]*$"),
     ("screaming-snake-case", "^[A-Z0-9]+(?:_[A-Z0-9]+)*$"),
     ("SCREAMING_SNAKE_CASE", "^[A-Z0-9]+(?:_[A-Z0-9]+)*$"),
+    ("flatcase", "^[a-z0-9]+$"),
+    ("dot-case", "^[a-z0-9]+(?:\\.[a-z0-9]+)*$"),
 ];
 
 /// Look up a built-in naming-convention matcher (`kebab-case`, `camelCase`,
@@ -136,6 +138,15 @@ pub fn suggest_case_rename(
             .map(|w| w.to_ascii_uppercase())
             .collect::<Vec<_>>()
             .join("_"),
+        "flatcase" => words
+            .iter()
+            .map(|w| w.to_ascii_lowercase())
+            .collect::<String>(),
+        "dot-case" => words
+            .iter()
+            .map(|w| w.to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join("."),
         _ => return None,
     };
 

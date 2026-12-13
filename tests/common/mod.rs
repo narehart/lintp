@@ -23,6 +23,7 @@ pub fn rule(rule: &str) -> RuleEntry {
         rule: rule.to_string(),
         message: None,
         severity: Severity::Error,
+        ignore: Vec::new(),
     }
 }
 

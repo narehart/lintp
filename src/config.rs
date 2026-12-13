@@ -85,7 +85,8 @@ struct RawLintPConfig {
 }
 
 /// A rule expression plus an optional human-readable message shown instead
-/// of the raw expression when the rule fails, and its [`Severity`].
+/// of the raw expression when the rule fails, its [`Severity`], and optional
+/// per-rule `ignore:` glob patterns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleEntry {
     /// The DSL expression a path must satisfy.
@@ -94,6 +95,8 @@ pub struct RuleEntry {
     pub message: Option<String>,
     /// Whether failing this rule is an error (exit 1) or warning (exit 0 unless `--deny-warnings`).
     pub severity: Severity,
+    /// Optional glob patterns exempted from this rule only (other rules still apply).
+    pub ignore: Vec<String>,
 }
 
 /// Parsed form of the `config:` block: rule keys are extension patterns
@@ -263,6 +266,7 @@ where
                             rule: s.clone(),
                             message: None,
                             severity: Severity::Error,
+                            ignore: Vec::new(),
                         },
                     );
                 }
@@ -316,6 +320,7 @@ where
                             rule: s,
                             message: None,
                             severity: Severity::Error,
+                            ignore: Vec::new(),
                         },
                         Value::Mapping(rule_map_value) => {
                             rule_entry_from_mapping::<D>(&nested_key, rule_map_value)?
@@ -362,11 +367,38 @@ where
     let mut rule = None;
     let mut message = None;
     let mut severity = Severity::Error;
+    let mut ignore = Vec::new();
 
     for (option_key, option_value) in mapping {
         let Value::String(option_name) = option_key else {
             return Err(D::Error::custom("Config keys must be strings"));
         };
+
+        if option_name == "ignore" {
+            match option_value {
+                Value::Sequence(items) => {
+                    for item in items {
+                        let Value::String(pat) = item else {
+                            return Err(D::Error::custom(format!(
+                                "'ignore' entries for rule '{key}' must be non-empty strings"
+                            )));
+                        };
+                        if pat.trim().is_empty() {
+                            return Err(D::Error::custom(format!(
+                                "'ignore' entries for rule '{key}' must be non-empty strings"
+                            )));
+                        }
+                        ignore.push(pat);
+                    }
+                }
+                _ => {
+                    return Err(D::Error::custom(format!(
+                        "'ignore' for rule '{key}' must be a list of strings"
+                    )));
+                }
+            }
+            continue;
+        }
 
         let Value::String(option_string) = option_value else {
             return Err(D::Error::custom(format!(
@@ -390,7 +422,7 @@ where
             }
             other => {
                 return Err(D::Error::custom(format!(
-                    "Unknown option '{other}' for rule '{key}': expected 'rule', 'message', or 'severity'"
+                    "Unknown option '{other}' for rule '{key}': expected 'rule', 'message', 'severity', or 'ignore'"
                 )));
             }
         }
@@ -403,6 +435,7 @@ where
         rule,
         message,
         severity,
+        ignore,
     })
 }
 
@@ -560,9 +593,23 @@ pub fn load_config(path: &Path) -> std::result::Result<ParsedConfig, crate::Erro
         },
     };
 
-    // Validate ignore patterns up front so a bad pattern fails at load time
-    // with the config location.
-    for pattern in &config.lintp.ignore {
+    // Validate global and per-rule ignore patterns up front so a bad pattern
+    // fails at load time with the config location.
+    let rule_ignores = config
+        .lintp
+        .config
+        .global_rules
+        .values()
+        .chain(
+            config
+                .lintp
+                .config
+                .path_rules
+                .values()
+                .flat_map(HashMap::values),
+        )
+        .flat_map(|entry| entry.ignore.iter());
+    for pattern in config.lintp.ignore.iter().chain(rule_ignores) {
         glob::Pattern::new(pattern).map_err(|e| crate::Error::Glob {
             kind: "ignore pattern",
             pattern: pattern.clone(),
@@ -753,6 +800,8 @@ const BUILTIN_FUNCTION_ARITIES: &[(&str, usize, usize)] = &[
     ("matches", 2, 2),
     ("in", 2, 2),
     ("without", 2, 2),
+    ("withoutPrefix", 2, 2),
+    ("replace", 3, 3),
     ("contains", 2, 2),
     ("startsWith", 2, 2),
     ("endsWith", 2, 2),
@@ -1104,6 +1153,18 @@ pub fn lint_config_in_dir_with_gitignore(
     root: &Path,
     respect_gitignore: bool,
 ) -> Vec<String> {
+    lint_config_in_dir_with_ignores(config, root, respect_gitignore, &[])
+}
+
+/// Like [`lint_config_in_dir_with_gitignore`], additionally honoring extra CLI
+/// `--ignore` glob patterns when checking whether path scopes match files.
+#[must_use]
+pub fn lint_config_in_dir_with_ignores(
+    config: &ParsedConfig,
+    root: &Path,
+    respect_gitignore: bool,
+    extra_ignore: &[String],
+) -> Vec<String> {
     let mut warnings = lint_config(config);
     let path_rules = &config.raw.lintp.config.path_rules;
     if path_rules.is_empty() || !root.is_dir() {
@@ -1115,6 +1176,7 @@ pub fn lint_config_in_dir_with_gitignore(
         .lintp
         .ignore
         .iter()
+        .chain(extra_ignore.iter())
         .filter_map(|raw| glob::Pattern::new(raw).ok().map(|p| (raw.contains('/'), p)))
         .collect();
     let gitignore = (respect_gitignore || config.raw.lintp.respect_gitignore)

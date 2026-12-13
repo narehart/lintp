@@ -544,6 +544,7 @@ fn test_lint_error_handling() -> Result<()> {
             rule: "invalid expression syntax".to_string(),
             message: None,
             severity: lintp::config::Severity::Error,
+            ignore: Vec::new(),
         },
     );
 

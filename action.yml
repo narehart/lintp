@@ -1,0 +1,208 @@
+name: "lintp"
+description: "Validate file naming conventions and directory structures with lintp"
+branding:
+  icon: "folder-check"
+  color: "green"
+
+inputs:
+  version:
+    description: "lintp release version to install (e.g. '0.14.0', 'v0.14.0', or 'latest')"
+    required: false
+    default: "latest"
+  config:
+    description: "Path to lintp.yml / lintp.yaml config file (auto-discovered when omitted)"
+    required: false
+    default: ""
+  paths:
+    description: "Space-separated files or directories to lint (defaults to '.')"
+    required: false
+    default: ""
+  format:
+    description: "Output format: human, json, github, or sarif"
+    required: false
+    default: "github"
+  staged:
+    description: "Lint only staged git files ('true' or 'false')"
+    required: false
+    default: "false"
+  diff:
+    description: "Lint only files changed since a git ref (e.g. 'origin/main')"
+    required: false
+    default: ""
+  deny-warnings:
+    description: "Fail (exit 1) when any severity: warn rule is violated ('true' or 'false')"
+    required: false
+    default: "false"
+  respect-gitignore:
+    description: "Also ignore paths matched by .gitignore files ('true' or 'false')"
+    required: false
+    default: "false"
+  ignore:
+    description: "Newline-separated extra ignore glob patterns passed via --ignore"
+    required: false
+    default: ""
+  baseline:
+    description: "Optional baseline file path passed via --baseline"
+    required: false
+    default: ""
+  stats:
+    description: "Print per-rule coverage statistics ('true' or 'false')"
+    required: false
+    default: "false"
+  sarif-file:
+    description: "Write stdout to this file (useful with format: sarif for upload-sarif)"
+    required: false
+    default: ""
+  args:
+    description: "Extra CLI arguments forwarded verbatim to lintp"
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install lintp binary
+      id: install
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        RUNNER_OS_NAME: ${{ runner.os }}
+        RUNNER_ARCH_NAME: ${{ runner.arch }}
+      run: |
+        set -euo pipefail
+
+        case "$RUNNER_OS_NAME" in
+          Linux)
+            case "$RUNNER_ARCH_NAME" in
+              X64) target="x86_64-unknown-linux-gnu" ;;
+              ARM64) target="aarch64-unknown-linux-gnu" ;;
+              *) echo "::error::Unsupported Linux architecture: $RUNNER_ARCH_NAME"; exit 1 ;;
+            esac
+            ext=""
+            ;;
+          macOS)
+            case "$RUNNER_ARCH_NAME" in
+              X64) target="x86_64-apple-darwin" ;;
+              ARM64) target="aarch64-apple-darwin" ;;
+              *) echo "::error::Unsupported macOS architecture: $RUNNER_ARCH_NAME"; exit 1 ;;
+            esac
+            ext=""
+            ;;
+          Windows)
+            case "$RUNNER_ARCH_NAME" in
+              X64|ARM64) target="x86_64-pc-windows-msvc" ;;
+              *) echo "::error::Unsupported Windows architecture: $RUNNER_ARCH_NAME"; exit 1 ;;
+            esac
+            ext=".exe"
+            ;;
+          *)
+            echo "::error::Unsupported OS: $RUNNER_OS_NAME"
+            exit 1
+            ;;
+        esac
+
+        asset="lintp-${target}${ext}"
+        if [[ -z "$INPUT_VERSION" || "$INPUT_VERSION" == "latest" ]]; then
+          base_url="https://github.com/narehart/lintp/releases/latest/download"
+          cache_key="latest"
+        else
+          tag="v${INPUT_VERSION#v}"
+          base_url="https://github.com/narehart/lintp/releases/download/${tag}"
+          cache_key="$tag"
+        fi
+
+        install_dir="${RUNNER_TEMP}/lintp-action/${cache_key}"
+        bin_path="${install_dir}/lintp${ext}"
+        mkdir -p "$install_dir"
+
+        if [[ ! -x "$bin_path" ]]; then
+          tmp_bin="${install_dir}/${asset}"
+          tmp_sha="${tmp_bin}.sha256"
+          curl -fsSL "${base_url}/${asset}" -o "$tmp_bin"
+          curl -fsSL "${base_url}/${asset}.sha256" -o "$tmp_sha"
+
+          expected="$(awk '{print $1}' "$tmp_sha" | tr '[:upper:]' '[:lower:]')"
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual="$(sha256sum "$tmp_bin" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
+          else
+            actual="$(shasum -a 256 "$tmp_bin" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
+          fi
+          if [[ -z "$expected" || "$expected" != "$actual" ]]; then
+            echo "::error::Checksum mismatch for ${asset} (expected ${expected}, got ${actual})"
+            rm -f "$tmp_bin" "$tmp_sha"
+            exit 1
+          fi
+
+          mv "$tmp_bin" "$bin_path"
+          rm -f "$tmp_sha"
+          chmod +x "$bin_path"
+        fi
+
+        echo "bin=${bin_path}" >> "$GITHUB_OUTPUT"
+
+    - name: Run lintp
+      shell: bash
+      env:
+        LINTP_BIN: ${{ steps.install.outputs.bin }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_PATHS: ${{ inputs.paths }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_STAGED: ${{ inputs.staged }}
+        INPUT_DIFF: ${{ inputs.diff }}
+        INPUT_DENY_WARNINGS: ${{ inputs.deny-warnings }}
+        INPUT_RESPECT_GITIGNORE: ${{ inputs.respect-gitignore }}
+        INPUT_IGNORE: ${{ inputs.ignore }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_STATS: ${{ inputs.stats }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_ARGS: ${{ inputs.args }}
+      run: |
+        set -euo pipefail
+
+        cmd=("$LINTP_BIN")
+        if [[ -n "$INPUT_CONFIG" ]]; then
+          cmd+=(--config "$INPUT_CONFIG")
+        fi
+        if [[ -n "$INPUT_FORMAT" ]]; then
+          cmd+=(--format "$INPUT_FORMAT")
+        fi
+        if [[ "$INPUT_STAGED" == "true" ]]; then
+          cmd+=(--staged)
+        fi
+        if [[ -n "$INPUT_DIFF" ]]; then
+          cmd+=(--diff "$INPUT_DIFF")
+        fi
+        if [[ "$INPUT_DENY_WARNINGS" == "true" ]]; then
+          cmd+=(--deny-warnings)
+        fi
+        if [[ "$INPUT_RESPECT_GITIGNORE" == "true" ]]; then
+          cmd+=(--respect-gitignore)
+        fi
+        if [[ "$INPUT_STATS" == "true" ]]; then
+          cmd+=(--stats)
+        fi
+        if [[ -n "$INPUT_BASELINE" ]]; then
+          cmd+=(--baseline "$INPUT_BASELINE")
+        fi
+        if [[ -n "$INPUT_IGNORE" ]]; then
+          while IFS= read -r pat; do
+            pat="${pat%$'\r'}"
+            [[ -n "$pat" ]] && cmd+=(--ignore "$pat")
+          done <<< "$INPUT_IGNORE"
+        fi
+        if [[ -n "$INPUT_ARGS" ]]; then
+          # Intentional word-splitting for user-supplied extra CLI flags
+          read -r -a extra_args <<< "$INPUT_ARGS"
+          cmd+=("${extra_args[@]}")
+        fi
+        if [[ -n "$INPUT_PATHS" ]]; then
+          read -r -a target_paths <<< "$INPUT_PATHS"
+          cmd+=("${target_paths[@]}")
+        fi
+
+        if [[ -n "$INPUT_SARIF_FILE" ]]; then
+          mkdir -p "$(dirname "$INPUT_SARIF_FILE")"
+          "${cmd[@]}" > "$INPUT_SARIF_FILE"
+        else
+          "${cmd[@]}"
+        fi

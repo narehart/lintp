@@ -223,7 +223,7 @@ fn json_schema_matches_supported_config_keys() -> Result<()> {
     }
 
     let rule_obj = &schema["definitions"]["ruleValue"]["oneOf"][1]["properties"];
-    for key in ["rule", "message", "severity"] {
+    for key in ["rule", "message", "severity", "ignore"] {
         assert!(
             rule_obj.get(key).is_some(),
             "docs/lintp.schema.json ruleValue is missing `{key}`"

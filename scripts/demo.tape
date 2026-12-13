@@ -28,16 +28,12 @@ Sleep 2200ms
 
 Type "lintp"
 Enter
-Sleep 3000ms
+Sleep 2600ms
 
-Type "mv src/components/navBar.tsx src/components/NavBar.tsx"
+Type "lintp --fix"
 Enter
-Sleep 500ms
-
-Type "mv src/utils/parse_query.ts src/utils/parse-query.ts"
-Enter
-Sleep 500ms
+Sleep 2200ms
 
 Type "lintp"
 Enter
-Sleep 3500ms
+Sleep 3200ms

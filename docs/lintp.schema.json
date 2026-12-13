@@ -32,7 +32,7 @@
         },
         "custom-matchers": {
           "type": "object",
-          "description": "Named reusable DSL expressions that rules can reference by name. Overrides built-in matchers (kebab-case, snake-case, camel-case, pascal-case, screaming-snake-case) when given the same name.",
+          "description": "Named reusable DSL expressions that rules can reference by name. Overrides built-in matchers (kebab-case, snake-case, camel-case, pascal-case, screaming-snake-case, flatcase, dot-case) when given the same name.",
           "additionalProperties": {
             "type": "string",
             "minLength": 1,
@@ -77,7 +77,7 @@
   },
   "definitions": {
     "ruleValue": {
-      "description": "Either an inline DSL expression string or an object with 'rule', optional 'message', and optional 'severity' ('error' or 'warn').",
+      "description": "Either an inline DSL expression string or an object with 'rule', optional 'message', optional 'severity' ('error' or 'warn'), and optional per-rule 'ignore' patterns.",
       "oneOf": [
         {
           "type": "string",
@@ -103,6 +103,14 @@
               "enum": ["error", "warn"],
               "default": "error",
               "description": "Rule severity: 'error' fails the run (exit 1); 'warn' reports a warning and exits 0 unless --deny-warnings is passed."
+            },
+            "ignore": {
+              "type": "array",
+              "description": "Glob patterns exempted from this rule only (other rules still apply).",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
             }
           }
         }

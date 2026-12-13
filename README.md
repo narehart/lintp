@@ -9,7 +9,7 @@ A powerful file system linter that validates directory structures and file namin
 
 <!-- site:sub Install lintp, write your first lintp.yml, and run it against a project — plus configuration, CLI flags, and troubleshooting. -->
 
-![lintp demo: failing files are flagged with the exact rule condition that failed, then pass after renaming](https://raw.githubusercontent.com/narehart/lintp/main/docs/assets/demo.gif)
+![lintp demo: failing files are flagged with exact rule conditions and auto-renamed with lintp --fix](https://raw.githubusercontent.com/narehart/lintp/main/docs/assets/demo.gif)
 
 ## Why lintp? <!-- note: relational rules, vs name-only linters -->
 
@@ -42,8 +42,21 @@ npm install -g lintp-cli
 ### From crates.io
 
 ```bash title="shell — install via cargo"
+cargo binstall lintp           # downloads the prebuilt release binary (fastest)
 cargo install lintp            # compiles with your Rust toolchain (1.85+)
 cargo install lintp --locked   # exact tested dependency versions
+```
+
+### GitHub Action
+
+Run `lintp` directly in GitHub Actions without installing Node or Rust — the composite action downloads and SHA-256-verifies the prebuilt binary:
+
+```yaml title=".github/workflows/lintp.yml"
+- uses: actions/checkout@v4
+- uses: narehart/lintp@v0
+  with:
+    format: github # or "sarif" with sarif-file: lintp.sarif
+    respect-gitignore: true
 ```
 
 ### Pre-commit
@@ -78,7 +91,7 @@ cargo build --release
 
 ## Quick Start <!-- note: first config, first run -->
 
-Run `lintp --init` to generate a starter `lintp.yml` tailored to your repo — it inspects existing files to infer your dominant naming conventions per extension and falls back to language defaults. Both `lintp.yml` and `lintp.yaml` are auto-discovered. Common case styles — `kebab-case`, `snake-case`, `camel-case`, `pascal-case`, and `screaming-snake-case` (plus `snake_case`, `camelCase`, `PascalCase`, `SCREAMING_SNAKE_CASE`) — are built in (run `lintp --list-matchers` to view all built-ins) and can be overridden under `custom-matchers`:
+Run `lintp --init` to generate a starter `lintp.yml` tailored to your repo — it inspects existing files to infer your dominant naming conventions per extension and falls back to language defaults. Both `lintp.yml` and `lintp.yaml` are auto-discovered. Common case styles — `kebab-case`, `snake-case`, `camel-case`, `pascal-case`, `screaming-snake-case`, `flatcase`, and `dot-case` (plus `snake_case`, `camelCase`, `PascalCase`, `SCREAMING_SNAKE_CASE`) — are built in (run `lintp --list-matchers` to view all built-ins) and can be overridden under `custom-matchers`:
 
 ```yaml title="lintp.yml"
 # yaml-language-server: $schema=https://narehart.github.io/lintp/lintp.schema.json
@@ -188,11 +201,11 @@ lintp:
     - "*.tmp"
 ```
 
-### Custom failure messages & severity
+### Custom failure messages, severity & per-rule ignore
 
-Any rule can be a map with a `message` that replaces the raw expression in failure output, and an optional `severity` (`error` by default, or `warn`). `severity: warn` reports violations as warnings and still exits `0` unless `--deny-warnings` is passed — ideal for rolling out new conventions gradually.
+Any rule can be a map with a `message` that replaces the raw expression in failure output, an optional `severity` (`error` by default, or `warn`), and an optional `ignore` list of glob patterns exempted from that rule only. `severity: warn` reports violations as warnings and still exits `0` unless `--deny-warnings` is passed — ideal for rolling out new conventions gradually.
 
-```yaml title="lintp.yml — custom message & severity"
+```yaml title="lintp.yml — custom message, severity & per-rule ignore"
 lintp:
   custom-matchers:
     component-file: "matches($BASENAME, /^[A-Z][a-zA-Z0-9]*$/)"
@@ -200,6 +213,8 @@ lintp:
     .tsx:
       rule: "component-file"
       message: "Components must be PascalCase (see CONTRIBUTING.md)"
+      ignore:
+        - "src/legacy/*"
     .md:
       rule: "kebab-case"
       severity: warn
@@ -231,6 +246,8 @@ The built-in functions (full documentation with examples in the [DSL Reference](
 | `startsWith(s, prefix)`    | String starts with prefix                         |
 | `endsWith(s, suffix)`      | String ends with suffix                           |
 | `without(s, suffix)`       | Remove a suffix if present                        |
+| `withoutPrefix(s, prefix)` | Remove a prefix if present                        |
+| `replace(s, from, to)`     | Replace all occurrences of `from` with `to`       |
 | `lower(s)` / `upper(s)`    | Convert a string to lowercase / uppercase         |
 | `count(s or list)`         | Length of a string (characters) or list           |
 | `in(item, list)`           | List membership                                   |
@@ -251,10 +268,16 @@ lintp /path/to/project             # lint a specific directory (auto-discovers i
 lintp src/a.ts src/b.ts            # lint specific files (great for lint-staged / pre-commit)
 lintp --staged                     # lint staged git files and their ancestor directories
 lintp --diff origin/main           # lint files changed since a git ref (plus ancestor directories)
+lintp --stdin                      # read target paths from stdin (one per line)
+lintp --stdin --stdin-null         # read NUL-delimited paths from stdin (-0; pairs with git diff -z / fd -0)
 lintp --fix                        # auto-rename failing files/dirs with built-in case suggestions
 lintp --fix --dry-run              # preview --fix renames without modifying files on disk
 lintp --watch                      # re-lint automatically when files, dirs, or config change
 lintp --watch --watch-interval 500 # customize --watch poll interval in ms (default 300, min 50)
+lintp --write-baseline base.json   # snapshot existing violations into a baseline file (exits 0)
+lintp --baseline base.json         # suppress baselined violations; fail only on new ones
+lintp --stats                      # print per-rule match/outcome counts and unmatched totals
+lintp --ignore "legacy/**"         # add extra ignore glob pattern(s) for this run (repeatable)
 lintp --init                       # generate a starter lintp.yml (infers conventions; honors --config)
 lintp --config custom.yml          # custom config file
 lintp --verbose                    # list passing files + timing (or config summary with --check-config)

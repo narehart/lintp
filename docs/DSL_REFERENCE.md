@@ -349,6 +349,24 @@ without($NAME, ".js")                            # Remove .js extension
 without(without($BASENAME, "-util"), "-helper")  # Chain removals
 ```
 
+#### `withoutPrefix(string, prefix)`
+
+Remove prefix from string if present.
+
+```yaml
+withoutPrefix($BASENAME, "use")                  # "useAuth" -> "Auth"
+withoutPrefix($NAME, "test_")                    # "test_auth.py" -> "auth.py"
+```
+
+#### `replace(string, from, to)`
+
+Replace all occurrences of `from` in `string` with `to`.
+
+```yaml
+replace($BASENAME, "_", "-")                     # "my_util" -> "my-util"
+exists("${replace($BASENAME, 'Impl', '')}.test.ts")
+```
+
 #### `lower(string)`
 
 Convert a string to lowercase (Unicode-aware).
@@ -615,13 +633,15 @@ Common naming-convention matchers are available in every rule without defining
 them under `custom-matchers:` (and can be overridden by defining a matcher with
 the same name):
 
-| Matcher                                        | Pattern                      |
-| ---------------------------------------------- | ---------------------------- |
-| `kebab-case`                                   | `^[a-z0-9]+(?:-[a-z0-9]+)*$` |
-| `snake-case`, `snake_case`                     | `^[a-z0-9]+(?:_[a-z0-9]+)*$` |
-| `camel-case`, `camelCase`                      | `^[a-z][a-zA-Z0-9]*$`        |
-| `pascal-case`, `PascalCase`                    | `^[A-Z][a-zA-Z0-9]*$`        |
-| `screaming-snake-case`, `SCREAMING_SNAKE_CASE` | `^[A-Z0-9]+(?:_[A-Z0-9]+)*$` |
+| Matcher                                        | Pattern                       |
+| ---------------------------------------------- | ----------------------------- |
+| `kebab-case`                                   | `^[a-z0-9]+(?:-[a-z0-9]+)*$`  |
+| `snake-case`, `snake_case`                     | `^[a-z0-9]+(?:_[a-z0-9]+)*$`  |
+| `camel-case`, `camelCase`                      | `^[a-z][a-zA-Z0-9]*$`         |
+| `pascal-case`, `PascalCase`                    | `^[A-Z][a-zA-Z0-9]*$`         |
+| `screaming-snake-case`, `SCREAMING_SNAKE_CASE` | `^[A-Z0-9]+(?:_[A-Z0-9]+)*$`  |
+| `flatcase`                                     | `^[a-z0-9]+$`                 |
+| `dot-case`                                     | `^[a-z0-9]+(?:\.[a-z0-9]+)*$` |
 
 When a path fails one of these built-in case matchers, failure output includes
 a conforming rename hint (for example `(e.g. bad-file.js)`).
