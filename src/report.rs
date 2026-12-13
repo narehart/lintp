@@ -7,16 +7,25 @@
 use anyhow::Result;
 use colored::Colorize;
 use lintp::config::Severity;
-use lintp::lint::{FixReport, FixStatus, LintResult, PathExplanation};
+use lintp::lint::{FixReport, FixStatus, LintResult, LintStats, PathExplanation};
 use lintp::util::forward_slashes;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::time::Duration;
 
+/// Baseline filtering summary attached when `--baseline` is active.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct BaselineSummary {
+    /// Violations suppressed because they matched an entry in the baseline file.
+    pub baselined: usize,
+    /// Entries in the baseline file that no longer failed on a full-tree run.
+    pub stale: Option<usize>,
+}
+
 /// Options controlling how [`write_report`] renders results.
 #[derive(Copy, Clone, Debug, Default)]
-pub struct ReportOptions {
+pub struct ReportOptions<'a> {
     /// Include passing paths alongside failures and append elapsed timing.
     pub verbose: bool,
     /// Cap the number of failures printed in human output (still counts all).
@@ -25,6 +34,10 @@ pub struct ReportOptions {
     pub elapsed: Option<Duration>,
     /// Treat `severity: warn` violations as blocking (return `Ok(false)`).
     pub deny_warnings: bool,
+    /// Optional baseline suppression / staleness counts (`--baseline`).
+    pub baseline: Option<BaselineSummary>,
+    /// Optional per-rule coverage breakdown (`--stats`).
+    pub stats: Option<&'a LintStats>,
 }
 
 /// How results are rendered.
@@ -45,6 +58,8 @@ pub enum Format {
 struct JsonReport<'a> {
     summary: Summary,
     results: Vec<JsonResult<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stats: Option<&'a LintStats>,
 }
 
 /// Counts for the entire run, not just the reported subset.
@@ -54,6 +69,10 @@ struct Summary {
     passed: usize,
     failed: usize,
     warnings: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    baselined: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stale_baseline: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -258,7 +277,7 @@ pub fn write_report<W: Write>(
     out: &mut W,
     results: &[LintResult],
     format: Format,
-    opts: ReportOptions,
+    opts: ReportOptions<'_>,
 ) -> Result<bool> {
     let mut failed = 0usize;
     let mut warnings = 0usize;
@@ -283,6 +302,8 @@ pub fn write_report<W: Write>(
         passed: results.len() - failed - warnings,
         failed,
         warnings,
+        baselined: opts.baseline.map(|b| b.baselined),
+        stale_baseline: opts.baseline.and_then(|b| b.stale),
     };
 
     match format {
@@ -291,6 +312,7 @@ pub fn write_report<W: Write>(
             let report = JsonReport {
                 summary: counts,
                 results: listed.iter().copied().map(JsonResult::from).collect(),
+                stats: opts.stats,
             };
 
             serde_json::to_writer_pretty(&mut *out, &report)?;
@@ -316,7 +338,7 @@ fn write_human_report<W: Write>(
     out: &mut W,
     listed: &[&LintResult],
     counts: &Summary,
-    opts: ReportOptions,
+    opts: ReportOptions<'_>,
 ) -> Result<()> {
     let mut shown_findings = 0usize;
     let mut printed_any = false;
@@ -366,7 +388,8 @@ fn write_human_report<W: Write>(
     };
 
     let w_word = plural(counts.warnings, "warning", "warnings");
-    if counts.checked == 0 {
+    let baselined = opts.baseline.map_or(0, |b| b.baselined);
+    if counts.checked == 0 && baselined == 0 {
         writeln!(out, "{}", "⚠ 0 paths checked".yellow())?;
     } else if counts.failed == 0 && counts.warnings == 0 {
         writeln!(
@@ -418,6 +441,98 @@ fn write_human_report<W: Write>(
                 .bold()
         )?;
     }
+
+    if let Some(base) = opts.baseline {
+        let mut notes = Vec::new();
+        if base.baselined > 0 {
+            notes.push(format!("{} baselined", base.baselined));
+        }
+        if let Some(stale) = base.stale.filter(|&n| n > 0) {
+            notes.push(format!(
+                "{stale} stale {} (re-run --write-baseline to prune)",
+                plural(stale, "entry", "entries")
+            ));
+        }
+        if !notes.is_empty() {
+            writeln!(
+                out,
+                "{}",
+                format!("  baseline: {}", notes.join(", ")).dimmed()
+            )?;
+        }
+    }
+
+    if let Some(stats) = opts.stats {
+        write_human_stats(out, stats)?;
+    }
+    Ok(())
+}
+
+fn write_human_stats<W: Write>(out: &mut W, stats: &LintStats) -> Result<()> {
+    writeln!(out)?;
+    writeln!(out, "{}", "Rule coverage stats:".bold())?;
+    let show_ignored = stats.by_rule.values().any(|s| s.ignored > 0);
+    let label_width = stats
+        .by_rule
+        .keys()
+        .map(String::len)
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    if show_ignored {
+        writeln!(
+            out,
+            "  {}",
+            format!(
+                "{:<label_width$}  {:>7}  {:>6}  {:>6}  {:>6}  {:>7}",
+                "Rule", "Checked", "Passed", "Failed", "Warned", "Ignored"
+            )
+            .dimmed()
+        )?;
+    } else {
+        writeln!(
+            out,
+            "  {}",
+            format!(
+                "{:<label_width$}  {:>7}  {:>6}  {:>6}  {:>6}",
+                "Rule", "Checked", "Passed", "Failed", "Warned"
+            )
+            .dimmed()
+        )?;
+    }
+    for (rule, s) in &stats.by_rule {
+        if show_ignored {
+            writeln!(
+                out,
+                "  {:<label_width$}  {:>7}  {:>6}  {:>6}  {:>6}  {:>7}",
+                rule.cyan(),
+                s.matched,
+                s.passed,
+                s.failed,
+                s.warnings,
+                s.ignored
+            )?;
+        } else {
+            writeln!(
+                out,
+                "  {:<label_width$}  {:>7}  {:>6}  {:>6}  {:>6}",
+                rule.cyan(),
+                s.matched,
+                s.passed,
+                s.failed,
+                s.warnings
+            )?;
+        }
+    }
+    writeln!(
+        out,
+        "  {}",
+        format!(
+            "Visited: {} ({} unmatched)",
+            stats.total_visited, stats.unmatched
+        )
+        .dimmed()
+    )?;
     Ok(())
 }
 
@@ -429,7 +544,7 @@ fn format_duration(d: Duration) -> String {
     }
 }
 
-fn display_path(path: &std::path::Path) -> String {
+pub fn display_path(path: &std::path::Path) -> String {
     let raw = forward_slashes(&path.display().to_string());
     raw.strip_prefix("./").unwrap_or(&raw).to_string()
 }
@@ -1101,6 +1216,7 @@ mod tests {
                 max_errors: None,
                 elapsed: None,
                 deny_warnings: false,
+                ..ReportOptions::default()
             },
             results,
         )
@@ -1141,6 +1257,7 @@ mod tests {
                 max_errors: Some(1),
                 elapsed: Some(Duration::from_millis(12)),
                 deny_warnings: false,
+                ..ReportOptions::default()
             },
             &two_fails,
         );
@@ -1157,6 +1274,7 @@ mod tests {
                 max_errors: None,
                 elapsed: Some(Duration::from_millis(1250)),
                 deny_warnings: false,
+                ..ReportOptions::default()
             },
             &[LintResult::Success(PathBuf::from("src/ok.js"))],
         );

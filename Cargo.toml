@@ -37,6 +37,7 @@ exclude = [
     "release-please-config.json",
     "tsconfig.json",
     "tsconfig.build.json",
+    "action.yml",
 ]
 
 # Both lib and bin targets
@@ -99,3 +100,8 @@ lto = "thin"
 codegen-units = 1
 # This CLI does not recover from panics.
 panic = "abort"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }{ binary-ext }"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "bin"

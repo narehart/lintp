@@ -53,8 +53,8 @@ lintp:
       rule: "!root || allowed-root-json"
       message: "New root-level JSON files must be added to the allowed-root-json list in lintp.yml"
     .yml:
-      rule: '!root || $NAME == "lintp.yml"'
-      message: "Root YAML is lintp.yml only; workflow YAML lives in .github/"
+      rule: '!root || in($NAME, ["lintp.yml", "action.yml"])'
+      message: "Root YAML is lintp.yml or action.yml only; workflow YAML lives in .github/"
     .toml:
       rule: '!root || $NAME == "Cargo.toml"'
       message: "Root TOML is Cargo.toml only"

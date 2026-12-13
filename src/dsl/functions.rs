@@ -315,6 +315,24 @@ pub(crate) fn call_function_impl(
                 _ => None,
             },
         ),
+        "withoutPrefix" => binary_function(
+            name,
+            args,
+            "withoutPrefix() requires string arguments",
+            |value, prefix| match (value, prefix) {
+                (Value::String(s), Value::String(prefix)) => Some(Ok(Value::String(
+                    s.strip_prefix(prefix).unwrap_or(s).to_string(),
+                ))),
+                _ => None,
+            },
+        ),
+        "replace" => {
+            expect_args(name, args, 3)?;
+            let haystack = string_arg(args, 0, "replace() requires three string arguments")?;
+            let from = string_arg(args, 1, "replace() requires three string arguments")?;
+            let to = string_arg(args, 2, "replace() requires three string arguments")?;
+            Ok(Value::String(haystack.replace(from, to)))
+        }
         "contains" => contains_function(args),
         "startsWith" => binary_function(
             name,

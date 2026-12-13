@@ -6,8 +6,9 @@ use clap::{CommandFactory, Parser};
 use clap_complete::Shell;
 use colored::Colorize;
 use regex::Regex;
-use std::collections::{BTreeSet, HashMap};
-use std::io::Write;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -16,7 +17,7 @@ use walkdir::WalkDir;
 use lintp::{config, dsl, lint};
 
 mod report;
-use report::{Format, ReportOptions, SarifFinding};
+use report::{BaselineSummary, Format, ReportOptions, SarifFinding};
 
 /// Filenames checked during automatic config discovery, in priority order.
 const CONFIG_FILENAMES: &[&str] = &["lintp.yml", "lintp.yaml"];
@@ -40,6 +41,7 @@ Examples:
   lintp --diff origin/main       Lint files changed since origin/main
   lintp --fix --dry-run          Preview automatic renames for case violations
   lintp --watch                  Re-lint automatically when files or config change
+  lintp --baseline base.json     Fail only on violations not recorded in base.json
   lintp --format sarif           Emit SARIF 2.1.0 for GitHub Code Scanning / IDEs
   lintp --init                   Generate a starter lintp.yml
   lintp --explain src/main.rs    Show which rule applies to one or more paths
@@ -84,6 +86,10 @@ struct Cli {
     #[arg(long)]
     respect_gitignore: bool,
 
+    /// Additional glob pattern(s) to ignore for this run (repeatable)
+    #[arg(long = "ignore", value_name = "GLOB")]
+    extra_ignore: Vec<String>,
+
     /// Treat `severity: warn` rule violations as errors (exit code 1)
     #[arg(long)]
     deny_warnings: bool,
@@ -92,8 +98,28 @@ struct Cli {
     #[arg(long, value_name = "N")]
     max_errors: Option<usize>,
 
+    /// Print per-rule match/outcome counts and unmatched path totals
+    #[arg(long, conflicts_with_all = ["init", "check_config", "explain", "completions", "list_matchers", "fix", "write_baseline"])]
+    stats: bool,
+
+    /// Suppress violations recorded in a baseline file (fail only on new violations)
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["init", "check_config", "explain", "completions", "list_matchers", "write_baseline"])]
+    baseline: Option<PathBuf>,
+
+    /// Write current violations to a baseline file and exit 0
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["init", "check_config", "explain", "completions", "list_matchers", "fix", "watch", "baseline", "staged", "diff", "stdin"])]
+    write_baseline: Option<PathBuf>,
+
+    /// Read target file/directory paths from stdin (one per line)
+    #[arg(long, conflicts_with_all = ["paths", "staged", "diff", "init", "check_config", "explain", "completions", "list_matchers", "watch"])]
+    stdin: bool,
+
+    /// Split `--stdin` paths on NUL bytes instead of newlines (pairs with `git diff -z` / `fd -0`)
+    #[arg(long, short = '0', requires = "stdin")]
+    stdin_null: bool,
+
     /// Re-lint automatically when watched files, directories, or config files change
-    #[arg(long, conflicts_with_all = ["init", "check_config", "explain", "completions", "list_matchers", "staged", "diff", "fix"])]
+    #[arg(long, conflicts_with_all = ["init", "check_config", "explain", "completions", "list_matchers", "staged", "diff", "fix", "stdin", "write_baseline"])]
     watch: bool,
 
     /// Poll interval in milliseconds for `--watch` (minimum 50)
@@ -636,6 +662,7 @@ fn run() -> Result<CliOutcome> {
                 strict: cli.strict,
                 verbose: cli.verbose,
                 respect_gitignore: cli.respect_gitignore,
+                extra_ignore: cli.extra_ignore,
             },
             &targets[0],
             &mut out,
@@ -649,11 +676,12 @@ fn run() -> Result<CliOutcome> {
     if let Some(explain_paths) = cli.explain {
         let mut explanations = Vec::with_capacity(explain_paths.len());
         for target in &explain_paths {
-            explanations.push(lint::explain_path_with_gitignore(
+            explanations.push(lint::explain_path_with_ignores(
                 &root,
                 target,
                 &config,
                 cli.respect_gitignore,
+                &cli.extra_ignore,
             )?);
         }
         let passed = if cli.quiet {
@@ -672,6 +700,11 @@ fn run() -> Result<CliOutcome> {
         });
     }
 
+    let loaded_baseline = match cli.baseline.as_deref() {
+        Some(path) => Some(load_baseline_file(path)?),
+        None => None,
+    };
+
     if cli.watch {
         if cli.watch_interval < 50 {
             bail!("--watch-interval must be at least 50ms");
@@ -681,6 +714,7 @@ fn run() -> Result<CliOutcome> {
                 bail!("Path not found: {}", target.display());
             }
         }
+        let compute_stale = targets.len() == 1 && targets[0].is_dir();
         let stderr = std::io::stderr();
         let mut err_out = stderr.lock();
         let passed = run_watch_loop(
@@ -689,14 +723,15 @@ fn run() -> Result<CliOutcome> {
                 root,
                 targets,
                 format: cli.format,
-                report_opts: ReportOptions {
-                    verbose: cli.verbose,
-                    max_errors: cli.max_errors,
-                    elapsed: None,
-                    deny_warnings: cli.deny_warnings,
-                },
+                verbose: cli.verbose,
+                max_errors: cli.max_errors,
+                deny_warnings: cli.deny_warnings,
+                stats: cli.stats,
                 quiet: cli.quiet,
                 respect_gitignore: cli.respect_gitignore,
+                extra_ignore: cli.extra_ignore,
+                baseline: loaded_baseline,
+                compute_stale,
                 interval: Duration::from_millis(cli.watch_interval),
                 max_reloads: None,
             },
@@ -712,21 +747,29 @@ fn run() -> Result<CliOutcome> {
     }
 
     let is_git_mode = cli.staged || cli.diff.is_some();
+    let is_full_tree = !is_git_mode
+        && !cli.stdin
+        && targets.len() == 1
+        && targets[0].is_dir()
+        && (targets[0] == Path::new(".")
+            || targets[0].canonicalize().ok() == root.canonicalize().ok());
     let lint_targets = if is_git_mode {
         let changed = resolve_git_targets(&root, cli.staged, cli.diff.as_deref())?;
         if changed.is_empty() {
-            if !cli.quiet {
-                match cli.format {
-                    Format::Human => writeln!(out, "{}", "✓ 0 changed files".green())?,
-                    Format::Json | Format::Sarif => {
-                        report::write_report(&mut out, &[], cli.format, ReportOptions::default())?;
-                    }
-                    Format::Github => {}
-                }
-            }
-            return Ok(CliOutcome::Passed);
+            return handle_empty_targets(cli.format, cli.quiet, "✓ 0 changed files", &mut out);
         }
         changed
+    } else if cli.stdin {
+        let stdin_paths = read_paths_from_reader(std::io::stdin().lock(), cli.stdin_null)?;
+        if stdin_paths.is_empty() {
+            return handle_empty_targets(cli.format, cli.quiet, "✓ 0 paths from stdin", &mut out);
+        }
+        for target in &stdin_paths {
+            if !target.exists() {
+                bail!("Path not found: {}", target.display());
+            }
+        }
+        stdin_paths
     } else {
         for target in &targets {
             if !target.exists() {
@@ -737,17 +780,50 @@ fn run() -> Result<CliOutcome> {
     };
 
     let started = Instant::now();
-    let results = lint::run_lint_with_options(
+    let (raw_results, stats) = lint::run_lint_with_stats(
         &root,
         &lint_targets,
         &config,
-        lint::LintOptions {
+        &lint::LintOptions {
             respect_gitignore: cli.respect_gitignore,
             recurse_dirs: !is_git_mode,
             verbose: false,
+            extra_ignore: cli.extra_ignore,
         },
     )?;
     let elapsed = started.elapsed();
+
+    if let Some(baseline_dest) = cli.write_baseline.as_deref() {
+        let written = write_baseline_file(baseline_dest, &root, &raw_results)?;
+        if !cli.quiet {
+            let shown = display_rel_to_cwd(baseline_dest);
+            if cli.format == Format::Json {
+                let doc = serde_json::json!({
+                    "baseline": shown,
+                    "entries": written,
+                });
+                serde_json::to_writer_pretty(&mut out, &doc)?;
+                writeln!(out)?;
+            } else {
+                writeln!(
+                    out,
+                    "{} Wrote {written} baseline {} to {}",
+                    "✓".green(),
+                    if written == 1 { "entry" } else { "entries" },
+                    shown.cyan()
+                )?;
+            }
+        }
+        return Ok(CliOutcome::Passed);
+    }
+
+    let (results, baseline_summary) = match loaded_baseline.as_ref() {
+        Some(base) => {
+            let (filtered, summary) = apply_baseline(raw_results, &root, base, is_full_tree);
+            (filtered, Some(summary))
+        }
+        None => (raw_results, None),
+    };
 
     if cli.fix {
         let fix_report = lint::apply_fixes(&results, cli.dry_run);
@@ -775,6 +851,8 @@ fn run() -> Result<CliOutcome> {
                 max_errors: cli.max_errors,
                 elapsed: Some(elapsed),
                 deny_warnings: cli.deny_warnings,
+                baseline: baseline_summary,
+                stats: cli.stats.then_some(&stats),
             },
         )?
     };
@@ -784,6 +862,24 @@ fn run() -> Result<CliOutcome> {
     } else {
         CliOutcome::LintFailed
     })
+}
+
+fn handle_empty_targets(
+    format: Format,
+    quiet: bool,
+    human_msg: &str,
+    out: &mut impl Write,
+) -> Result<CliOutcome> {
+    if !quiet {
+        match format {
+            Format::Human => writeln!(out, "{}", human_msg.green())?,
+            Format::Json | Format::Sarif => {
+                report::write_report(out, &[], format, ReportOptions::default())?;
+            }
+            Format::Github => {}
+        }
+    }
+    Ok(CliOutcome::Passed)
 }
 
 fn run_list_matchers(
@@ -843,6 +939,7 @@ struct CheckConfigOptions {
     strict: bool,
     verbose: bool,
     respect_gitignore: bool,
+    extra_ignore: Vec<String>,
 }
 
 fn run_check_config(
@@ -857,6 +954,7 @@ fn run_check_config(
         strict,
         verbose,
         respect_gitignore,
+        extra_ignore,
     } = opts;
     let loaded = resolve_config_path(explicit_config, first_target)
         .map_err(|err| (None, err))
@@ -901,7 +999,8 @@ fn run_check_config(
     };
 
     let root = determine_root(&config_path, auto_discovered, &[first_target.to_path_buf()]);
-    let warnings = config::lint_config_in_dir_with_gitignore(&config, &root, respect_gitignore);
+    let warnings =
+        config::lint_config_in_dir_with_ignores(&config, &root, respect_gitignore, &extra_ignore);
     let strict_failed = strict && !warnings.is_empty();
     if !quiet {
         let shown = display_rel_to_cwd(&config_path);
@@ -1080,14 +1179,148 @@ fn write_config_summary(out: &mut impl Write, config: &config::ParsedConfig) -> 
     Ok(())
 }
 
+const BASELINE_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+struct BaselineEntry {
+    path: String,
+    rule: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct BaselineFile {
+    version: u32,
+    entries: Vec<BaselineEntry>,
+}
+
+fn baseline_key_path(root: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    report::display_path(rel)
+}
+
+fn write_baseline_file(dest: &Path, root: &Path, results: &[lint::LintResult]) -> Result<usize> {
+    let mut entries = BTreeSet::new();
+    for result in results {
+        if let lint::LintResult::Failure { path, rule, .. } = result {
+            entries.insert(BaselineEntry {
+                path: baseline_key_path(root, path),
+                rule: rule.clone(),
+            });
+        }
+    }
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!("Failed to create baseline directory '{}'", parent.display())
+        })?;
+    }
+    let count = entries.len();
+    let doc = BaselineFile {
+        version: BASELINE_VERSION,
+        entries: entries.into_iter().collect(),
+    };
+    let mut json = serde_json::to_string_pretty(&doc)?;
+    json.push('\n');
+    std::fs::write(dest, json)
+        .with_context(|| format!("Failed to write baseline file '{}'", dest.display()))?;
+    Ok(count)
+}
+
+fn load_baseline_file(src: &Path) -> Result<BTreeSet<BaselineEntry>> {
+    let raw = std::fs::read_to_string(src)
+        .with_context(|| format!("Failed to read baseline file '{}'", src.display()))?;
+    let parsed: BaselineFile = serde_json::from_str(&raw)
+        .with_context(|| format!("Failed to parse baseline file '{}'", src.display()))?;
+    if parsed.version != BASELINE_VERSION {
+        bail!(
+            "Unsupported baseline version {} in '{}' (expected {BASELINE_VERSION})",
+            parsed.version,
+            src.display()
+        );
+    }
+    Ok(parsed
+        .entries
+        .into_iter()
+        .map(|entry| BaselineEntry {
+            path: report::display_path(Path::new(&entry.path)),
+            rule: entry.rule,
+        })
+        .collect())
+}
+
+fn apply_baseline(
+    results: Vec<lint::LintResult>,
+    root: &Path,
+    baseline: &BTreeSet<BaselineEntry>,
+    compute_stale: bool,
+) -> (Vec<lint::LintResult>, BaselineSummary) {
+    let mut filtered = Vec::with_capacity(results.len());
+    let mut matched = HashSet::new();
+    let mut baselined = 0usize;
+
+    for result in results {
+        if let lint::LintResult::Failure { path, rule, .. } = &result {
+            let key = BaselineEntry {
+                path: baseline_key_path(root, path),
+                rule: rule.clone(),
+            };
+            if baseline.contains(&key) {
+                matched.insert(key);
+                baselined += 1;
+                continue;
+            }
+        }
+        filtered.push(result);
+    }
+
+    let stale = compute_stale.then(|| baseline.len().saturating_sub(matched.len()));
+    (filtered, BaselineSummary { baselined, stale })
+}
+
+fn read_paths_from_reader(mut reader: impl Read, nul_delimited: bool) -> Result<Vec<PathBuf>> {
+    let mut buf = Vec::new();
+    reader
+        .read_to_end(&mut buf)
+        .context("Failed to read paths from stdin")?;
+    let mut seen = HashSet::new();
+    let mut paths = Vec::new();
+    if nul_delimited {
+        for chunk in buf.split(|&b| b == 0) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let s = String::from_utf8_lossy(chunk);
+            let trimmed = s.as_ref();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                paths.push(PathBuf::from(trimmed));
+            }
+        }
+    } else {
+        let text = String::from_utf8_lossy(&buf);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                paths.push(PathBuf::from(trimmed));
+            }
+        }
+    }
+    Ok(paths)
+}
+
+#[allow(clippy::struct_excessive_bools)]
 struct WatchOptions {
     config_path: PathBuf,
     root: PathBuf,
     targets: Vec<PathBuf>,
     format: Format,
-    report_opts: ReportOptions,
+    verbose: bool,
+    max_errors: Option<usize>,
+    deny_warnings: bool,
+    stats: bool,
     quiet: bool,
     respect_gitignore: bool,
+    extra_ignore: Vec<String>,
+    baseline: Option<BTreeSet<BaselineEntry>>,
+    compute_stale: bool,
     interval: Duration,
     max_reloads: Option<usize>,
 }
@@ -1107,30 +1340,42 @@ fn execute_watch_pass(
     out: &mut impl Write,
 ) -> Result<bool> {
     let started = Instant::now();
-    let results = lint::run_lint_with_options(
+    let (raw_results, stats) = lint::run_lint_with_stats(
         &opts.root,
         &opts.targets,
         cfg,
-        lint::LintOptions {
+        &lint::LintOptions {
             respect_gitignore: opts.respect_gitignore,
             recurse_dirs: true,
             verbose: false,
+            extra_ignore: opts.extra_ignore.clone(),
         },
     )?;
     let elapsed = started.elapsed();
 
+    let (results, baseline_summary) = match opts.baseline.as_ref() {
+        Some(base) => {
+            let (filtered, summary) =
+                apply_baseline(raw_results, &opts.root, base, opts.compute_stale);
+            (filtered, Some(summary))
+        }
+        None => (raw_results, None),
+    };
+
     let passed = if opts.quiet {
-        !results
-            .iter()
-            .any(|r| r.is_blocking(opts.report_opts.deny_warnings))
+        !results.iter().any(|r| r.is_blocking(opts.deny_warnings))
     } else {
         report::write_report(
             out,
             &results,
             opts.format,
             ReportOptions {
+                verbose: opts.verbose,
+                max_errors: opts.max_errors,
                 elapsed: Some(elapsed),
-                ..opts.report_opts
+                deny_warnings: opts.deny_warnings,
+                baseline: baseline_summary,
+                stats: opts.stats.then_some(&stats),
             },
         )?
     };
@@ -1179,7 +1424,13 @@ where
     let mut config_files = watched_config_paths(&opts.config_path, current_config.as_ref());
     let mut last_config_stamps = collect_config_stamps(&config_files);
     let mut last_entries = current_config.as_ref().map_or_else(Vec::new, |cfg| {
-        lint::collect_watched_entries(&opts.root, &opts.targets, cfg, opts.respect_gitignore)
+        lint::collect_watched_entries_with_ignores(
+            &opts.root,
+            &opts.targets,
+            cfg,
+            opts.respect_gitignore,
+            &opts.extra_ignore,
+        )
     });
 
     let mut last_passed = match current_config.as_ref() {
@@ -1216,11 +1467,12 @@ where
                 Ok(cfg) => {
                     config_files = watched_config_paths(&opts.config_path, Some(&cfg));
                     last_config_stamps = collect_config_stamps(&config_files);
-                    last_entries = lint::collect_watched_entries(
+                    last_entries = lint::collect_watched_entries_with_ignores(
                         &opts.root,
                         &opts.targets,
                         &cfg,
                         opts.respect_gitignore,
+                        &opts.extra_ignore,
                     );
                     if !opts.quiet && opts.format == Format::Human {
                         writeln!(out, "\n{}", "— Config reloaded —".dimmed())?;
@@ -1242,11 +1494,12 @@ where
         }
 
         if let Some(cfg) = current_config.as_ref() {
-            let next_entries = lint::collect_watched_entries(
+            let next_entries = lint::collect_watched_entries_with_ignores(
                 &opts.root,
                 &opts.targets,
                 cfg,
                 opts.respect_gitignore,
+                &opts.extra_ignore,
             );
             if next_entries != last_entries {
                 last_entries = next_entries;
@@ -1285,11 +1538,35 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{run_watch_with_hook, WatchOptions};
-    use crate::report::{Format, ReportOptions};
+    use super::{read_paths_from_reader, run_watch_with_hook, WatchOptions};
+    use crate::report::Format;
     use std::fs;
+    use std::path::PathBuf;
     use std::time::Duration;
     use tempfile::TempDir;
+
+    #[test]
+    fn read_paths_from_reader_handles_newlines_crlf_and_nul_bytes() {
+        let lines =
+            read_paths_from_reader(&b"src/a.ts\r\n\n  src/b.ts  \nsrc/a.ts\n"[..], false).unwrap();
+        assert_eq!(
+            lines,
+            vec![PathBuf::from("src/a.ts"), PathBuf::from("src/b.ts")]
+        );
+
+        let nul = read_paths_from_reader(
+            &b"src/a.ts\0\0src/dir with spaces/b.ts\0src/a.ts\0"[..],
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            nul,
+            vec![
+                PathBuf::from("src/a.ts"),
+                PathBuf::from("src/dir with spaces/b.ts")
+            ]
+        );
+    }
 
     #[test]
     fn watch_loop_detects_new_file_and_recovers_from_invalid_config() {
@@ -1315,9 +1592,15 @@ mod tests {
                 root: root.clone(),
                 targets: vec![root],
                 format: Format::Human,
-                report_opts: ReportOptions::default(),
+                verbose: false,
+                max_errors: None,
+                deny_warnings: false,
+                stats: false,
                 quiet: false,
                 respect_gitignore: false,
+                extra_ignore: Vec::new(),
+                baseline: None,
+                compute_stale: true,
                 interval: Duration::from_millis(300),
                 max_reloads: Some(3),
             },

@@ -6,7 +6,7 @@ This document defines reusable patterns that are used throughout the lintp docum
 
 ### Case Conventions
 
-`kebab-case`, `snake-case` / `snake_case`, `camel-case` / `camelCase`, `pascal-case` / `PascalCase`, and `screaming-snake-case` / `SCREAMING_SNAKE_CASE` are **built in** — you can reference them directly in rules without defining them under `custom-matchers:`, and inspect them from the CLI with `lintp --list-matchers`. Their equivalent regexes are shown below if you want to customize or override them:
+`kebab-case`, `snake-case` / `snake_case`, `camel-case` / `camelCase`, `pascal-case` / `PascalCase`, `screaming-snake-case` / `SCREAMING_SNAKE_CASE`, `flatcase`, and `dot-case` are **built in** — you can reference them directly in rules without defining them under `custom-matchers:`, and inspect them from the CLI with `lintp --list-matchers`. Their equivalent regexes are shown below if you want to customize or override them:
 
 ```yaml
 # kebab-case: lowercase with hyphens
@@ -180,9 +180,9 @@ For directory sets, the same shape applies to `.dir`:
     message: "new src/ directories must be added to lintp.yml"
 ```
 
-## Nesting Depth, Case Normalization & Gradual Rollout
+## Nesting Depth, Case Normalization, Per-Rule Ignore & Gradual Rollout
 
-Combine `$DEPTH`, `lower()`/`upper()`, and `severity: warn` for structural guardrails and incremental adoption:
+Combine `$DEPTH`, `lower()`/`upper()`, `withoutPrefix()`, `replace()`, per-rule `ignore:`, and `severity: warn` for structural guardrails and incremental adoption:
 
 ```yaml
 lintp:
@@ -190,6 +190,10 @@ lintp:
     .dir:
       rule: "kebab-case && $DEPTH <= 4"
       message: "Directories must be kebab-case and at most 4 levels deep"
+    .ts:
+      rule: 'kebab-case || (startsWith($BASENAME, "use") && exists("${withoutPrefix($BASENAME, ''use'')}.tsx"))'
+      ignore:
+        - "src/generated/*"
     .md:
       rule: 'kebab-case || in(lower($BASENAME), ["readme", "changelog", "license"])'
       severity: warn

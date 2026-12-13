@@ -1,7 +1,8 @@
 use anyhow::{Context as ErrorContext, Result};
 use glob::Pattern;
+use serde::Serialize;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
@@ -15,6 +16,8 @@ use crate::dsl::evaluator::{
 use crate::dsl::parser::parse_expression;
 use crate::gitignore::GitignoreMatcher;
 use crate::util::forward_slashes_cow;
+
+type Res<T> = std::result::Result<T, crate::Error>;
 
 /// Outcome of checking a single file or directory against its applicable
 /// rule.
@@ -168,11 +171,58 @@ pub struct PathExplanation {
     pub result: Option<LintResult>,
 }
 
+/// Per-rule match and outcome counts collected for `--stats`.
+#[must_use]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct RuleStats {
+    /// Total paths evaluated against this rule (`passed + failed + warnings`).
+    pub matched: usize,
+    /// Paths that satisfied this rule.
+    pub passed: usize,
+    /// Paths that failed with `severity: error`.
+    pub failed: usize,
+    /// Paths that failed with `severity: warn`.
+    pub warnings: usize,
+    /// Paths exempted by this rule's own `ignore:` patterns.
+    pub ignored: usize,
+}
+
+/// Aggregate rule-coverage statistics collected during a lint run (`--stats`).
+#[must_use]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct LintStats {
+    /// Total non-ignored paths visited during the run.
+    pub total_visited: usize,
+    /// Visited paths that matched no configured rule.
+    pub unmatched: usize,
+    /// Per-rule breakdown keyed by rule label (e.g. `.rs` or `src/ui/* -> .tsx`).
+    pub by_rule: BTreeMap<String, RuleStats>,
+}
+
 /// A compiled ignore entry; unanchored patterns (no `/`) also match any
 /// nested entry's filename, while anchored patterns match the full relative path.
 struct IgnoreRule {
     pattern: Pattern,
     anchored: bool,
+}
+
+fn compile_ignore_rules<'a>(
+    patterns: impl Iterator<Item = &'a String>,
+) -> std::result::Result<Vec<IgnoreRule>, crate::Error> {
+    patterns
+        .map(|raw| {
+            Pattern::new(raw)
+                .map(|pattern| IgnoreRule {
+                    anchored: raw.contains('/'),
+                    pattern,
+                })
+                .map_err(|e| crate::Error::Glob {
+                    kind: "ignore pattern",
+                    pattern: raw.clone(),
+                    source: e,
+                })
+        })
+        .collect()
 }
 
 /// Compiled ignore and path-scope patterns prepared once per run.
@@ -186,25 +236,9 @@ impl<'a> CompiledMatchers<'a> {
     fn compile(
         config: &'a ParsedConfig,
         gitignore_root: Option<&Path>,
+        extra_ignore: &[String],
     ) -> std::result::Result<Self, crate::Error> {
-        let ignore = config
-            .raw
-            .lintp
-            .ignore
-            .iter()
-            .map(|raw| {
-                Pattern::new(raw)
-                    .map(|pattern| IgnoreRule {
-                        anchored: raw.contains('/'),
-                        pattern,
-                    })
-                    .map_err(|e| crate::Error::Glob {
-                        kind: "ignore pattern",
-                        pattern: raw.clone(),
-                        source: e,
-                    })
-            })
-            .collect::<std::result::Result<Vec<IgnoreRule>, crate::Error>>()?;
+        let ignore = compile_ignore_rules(config.raw.lintp.ignore.iter().chain(extra_ignore))?;
 
         let gitignore = gitignore_root.map(GitignoreMatcher::new);
 
@@ -260,6 +294,7 @@ impl<'a> CompiledMatchers<'a> {
 struct LintCaches<'a> {
     preparsed_rules: &'a HashMap<String, Expression>,
     lazy_rules: HashMap<String, Expression>,
+    rule_ignores: HashMap<Vec<String>, Vec<IgnoreRule>>,
     fs: FsCache,
     dirs: DirCache,
     regex: RegexCache,
@@ -271,11 +306,28 @@ impl<'a> LintCaches<'a> {
         Self {
             preparsed_rules,
             lazy_rules: HashMap::new(),
+            rule_ignores: HashMap::new(),
             fs: FsCache::default(),
             dirs: DirCache::default(),
             regex: RegexCache::default(),
             globs: GlobCache::default(),
         }
+    }
+
+    fn first_rule_ignore(
+        &mut self,
+        rel_path: &Path,
+        patterns: &[String],
+    ) -> std::result::Result<Option<String>, crate::Error> {
+        if patterns.is_empty() {
+            return Ok(None);
+        }
+        if !self.rule_ignores.contains_key(patterns) {
+            let compiled = compile_ignore_rules(patterns.iter())?;
+            self.rule_ignores.insert(patterns.to_vec(), compiled);
+        }
+        let compiled = &self.rule_ignores[patterns];
+        Ok(first_matching_ignore(rel_path, compiled, true).map(|p| p.as_str().to_string()))
     }
 
     fn ensure_rule_parsed(&mut self, rule_str: &str) -> Result<()> {
@@ -329,12 +381,13 @@ pub fn run_lint(
             respect_gitignore: false,
             recurse_dirs: true,
             verbose,
+            extra_ignore: Vec::new(),
         },
     )
 }
 
 /// Options controlling how [`run_lint_with_options`] walks and filters targets.
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct LintOptions {
     /// Also apply `.gitignore` files and `.git/info/exclude`.
     pub respect_gitignore: bool,
@@ -344,6 +397,8 @@ pub struct LintOptions {
     pub recurse_dirs: bool,
     /// Print each checked path to stdout as it is visited.
     pub verbose: bool,
+    /// Additional ignore glob patterns (e.g. from CLI `--ignore <GLOB>`).
+    pub extra_ignore: Vec<String>,
 }
 
 impl Default for LintOptions {
@@ -352,6 +407,7 @@ impl Default for LintOptions {
             respect_gitignore: false,
             recurse_dirs: true,
             verbose: false,
+            extra_ignore: Vec::new(),
         }
     }
 }
@@ -391,17 +447,41 @@ pub fn run_lint_paths(
 /// # Errors
 ///
 /// Same error conditions as [`run_lint`].
+#[allow(clippy::needless_pass_by_value)]
 pub fn run_lint_with_options(
     root: &Path,
     targets: &[PathBuf],
     config: &ParsedConfig,
     options: LintOptions,
-) -> std::result::Result<Vec<LintResult>, crate::Error> {
+) -> Res<Vec<LintResult>> {
+    run_lint_with_stats(root, targets, config, &options).map(|(results, _)| results)
+}
+
+fn format_rule_label(scope: Option<&str>, rule_key: &str) -> String {
+    match scope {
+        Some(s) => format!("{s} -> {rule_key}"),
+        None => rule_key.to_string(),
+    }
+}
+
+/// Like [`run_lint_with_options`], additionally returning [`LintStats`] with
+/// per-rule hit/pass/fail/warn/ignored counts and unmatched path totals.
+///
+/// # Errors
+///
+/// Same error conditions as [`run_lint`].
+pub fn run_lint_with_stats(
+    root: &Path,
+    targets: &[PathBuf],
+    config: &ParsedConfig,
+    options: &LintOptions,
+) -> std::result::Result<(Vec<LintResult>, LintStats), crate::Error> {
     let gitignore_root =
         (options.respect_gitignore || config.raw.lintp.respect_gitignore).then_some(root);
-    let compiled = CompiledMatchers::compile(config, gitignore_root)?;
+    let compiled = CompiledMatchers::compile(config, gitignore_root, &options.extra_ignore)?;
     let mut caches = LintCaches::new(&config.parsed_rules);
     let mut results = Vec::new();
+    let mut stats = LintStats::default();
     let verbose = options.verbose;
     let recurse_dirs = options.recurse_dirs;
 
@@ -438,7 +518,7 @@ pub fn run_lint_with_options(
                 println!("Checking: {}", rel_path.display());
             }
             let eval_path = normalize_eval_path(target, &rel_path);
-            let result = check_single_path(
+            if let Some(result) = check_single_path(
                 target,
                 &eval_path,
                 &rel_path,
@@ -448,8 +528,10 @@ pub fn run_lint_with_options(
                 config,
                 &compiled.path_rules,
                 &mut caches,
-            )?;
-            results.push(result);
+                &mut stats,
+            )? {
+                results.push(result);
+            }
             continue;
         }
 
@@ -501,7 +583,7 @@ pub fn run_lint_with_options(
                 entry.file_type().is_dir() || (entry.path_is_symlink() && entry.path().is_dir());
             let eval_path = normalize_eval_path(path, &rel_path);
 
-            let result = check_single_path(
+            if let Some(result) = check_single_path(
                 path,
                 &eval_path,
                 &rel_path,
@@ -511,12 +593,14 @@ pub fn run_lint_with_options(
                 config,
                 &compiled.path_rules,
                 &mut caches,
-            )?;
-            results.push(result);
+                &mut stats,
+            )? {
+                results.push(result);
+            }
         }
     }
 
-    Ok(results)
+    Ok((results, stats))
 }
 
 /// Explain how a single `target` path (under `root`) is handled by `config`:
@@ -528,12 +612,8 @@ pub fn run_lint_with_options(
 /// Returns [`crate::Error::Glob`] if a config glob fails to compile,
 /// [`crate::Error::Dsl`] if the matched rule fails to parse or evaluate, or
 /// [`crate::Error::Internal`] if `target` has no file name.
-pub fn explain_path(
-    root: &Path,
-    target: &Path,
-    config: &ParsedConfig,
-) -> std::result::Result<PathExplanation, crate::Error> {
-    explain_path_with_gitignore(root, target, config, false)
+pub fn explain_path(root: &Path, target: &Path, config: &ParsedConfig) -> Res<PathExplanation> {
+    explain_path_with_ignores(root, target, config, false, &[])
 }
 
 /// Like [`explain_path`], with an explicit `respect_gitignore` override
@@ -547,9 +627,25 @@ pub fn explain_path_with_gitignore(
     target: &Path,
     config: &ParsedConfig,
     respect_gitignore: bool,
+) -> Res<PathExplanation> {
+    explain_path_with_ignores(root, target, config, respect_gitignore, &[])
+}
+
+/// Like [`explain_path_with_gitignore`], additionally honoring extra CLI
+/// `--ignore` glob patterns.
+///
+/// # Errors
+///
+/// Same error conditions as [`explain_path`].
+pub fn explain_path_with_ignores(
+    root: &Path,
+    target: &Path,
+    config: &ParsedConfig,
+    respect_gitignore: bool,
+    extra_ignore: &[String],
 ) -> std::result::Result<PathExplanation, crate::Error> {
     let gitignore_root = (respect_gitignore || config.raw.lintp.respect_gitignore).then_some(root);
-    let compiled = CompiledMatchers::compile(config, gitignore_root)?;
+    let compiled = CompiledMatchers::compile(config, gitignore_root, extra_ignore)?;
     let mut caches = LintCaches::new(&config.parsed_rules);
 
     let rel_path = compute_rel_path(root, target);
@@ -596,6 +692,24 @@ pub fn explain_path_with_gitignore(
         &config.raw.lintp.config.global_rules,
         &compiled.path_rules,
     );
+
+    if let Some((scope, key, entry)) = matched {
+        if let Some(pat) = caches.first_rule_ignore(&rel_path, &entry.ignore)? {
+            return Ok(PathExplanation {
+                path: target.to_path_buf(),
+                exists,
+                is_dir,
+                ignored_by: Some(format!("{pat} (rule '{key}')")),
+                matched_scope: scope.map(ToString::to_string),
+                rule_key: Some(key.to_string()),
+                rule_expr: Some(entry.rule.clone()),
+                variables,
+                matcher_traces: Vec::new(),
+                suggestion: None,
+                result: None,
+            });
+        }
+    }
 
     let (matched_scope, rule_key, rule_expr, matcher_traces, suggestion, result) =
         if let Some((scope, key, entry)) = matched {
@@ -811,7 +925,10 @@ fn check_single_path(
     config: &ParsedConfig,
     path_rule_patterns: &[(Pattern, &HashMap<String, RuleEntry>)],
     caches: &mut LintCaches,
-) -> std::result::Result<LintResult, crate::Error> {
+    stats: &mut LintStats,
+) -> std::result::Result<Option<LintResult>, crate::Error> {
+    stats.total_visited += 1;
+
     let Some((scope, rule_key, entry)) = find_matching_rule(
         rel_path,
         name,
@@ -819,10 +936,17 @@ fn check_single_path(
         &config.raw.lintp.config.global_rules,
         path_rule_patterns,
     ) else {
-        return Ok(LintResult::Success(path.to_path_buf()));
+        stats.unmatched += 1;
+        return Ok(Some(LintResult::Success(path.to_path_buf())));
     };
 
-    evaluate_rule_entry(
+    let rule_label = format_rule_label(scope, rule_key);
+    if caches.first_rule_ignore(rel_path, &entry.ignore)?.is_some() {
+        stats.by_rule.entry(rule_label).or_default().ignored += 1;
+        return Ok(None);
+    }
+
+    let result = evaluate_rule_entry(
         path,
         eval_path,
         rel_path,
@@ -838,7 +962,23 @@ fn check_single_path(
         caches,
     )
     .map(|(result, _, _)| result)
-    .map_err(|e| crate::Error::Dsl(format!("{e:#}")))
+    .map_err(|e| crate::Error::Dsl(format!("{e:#}")))?;
+
+    let rule_stat = stats.by_rule.entry(rule_label).or_default();
+    rule_stat.matched += 1;
+    match &result {
+        LintResult::Success(_) => rule_stat.passed += 1,
+        LintResult::Failure {
+            severity: Severity::Error,
+            ..
+        } => rule_stat.failed += 1,
+        LintResult::Failure {
+            severity: Severity::Warn,
+            ..
+        } => rule_stat.warnings += 1,
+    }
+
+    Ok(Some(result))
 }
 
 /// Borrowed/owned path-derived strings for `EvalVars::File` — avoids allocating
@@ -1304,8 +1444,20 @@ pub fn collect_watched_entries(
     config: &ParsedConfig,
     respect_gitignore: bool,
 ) -> Vec<(PathBuf, bool)> {
+    collect_watched_entries_with_ignores(root, targets, config, respect_gitignore, &[])
+}
+
+/// Like [`collect_watched_entries`], additionally honoring extra CLI `--ignore`
+/// glob patterns.
+pub fn collect_watched_entries_with_ignores(
+    root: &Path,
+    targets: &[PathBuf],
+    config: &ParsedConfig,
+    respect_gitignore: bool,
+    extra_ignore: &[String],
+) -> Vec<(PathBuf, bool)> {
     let gitignore_root = (respect_gitignore || config.raw.lintp.respect_gitignore).then_some(root);
-    let Ok(compiled) = CompiledMatchers::compile(config, gitignore_root) else {
+    let Ok(compiled) = CompiledMatchers::compile(config, gitignore_root, extra_ignore) else {
         return Vec::new();
     };
     let mut entries = Vec::new();
