@@ -1,11 +1,11 @@
 name: Auto-Merge Dependencies
 
 on:
-  pull_request_target:
+  workflow_run:
+    workflows:
+      - "PR Checks"
     types:
-      - opened
-      - reopened
-      - synchronize
+      - completed
 
 permissions: {}
 
@@ -13,27 +13,74 @@ jobs:
   auto-merge:
     runs-on: ubuntu-latest
     if: >-
-      github.actor == 'dependabot[bot]' &&
-      github.event.pull_request.user.login == 'dependabot[bot]'
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/') &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     permissions:
       pull-requests: read
     steps:
-      # Never check out PR code in pull_request_target; only inspect Dependabot
-      # metadata (which also verifies Dependabot's commit signature by default).
-      - name: Fetch Dependabot metadata
-        id: metadata
-        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
-        with:
-          github-token: "${{ secrets.GITHUB_TOKEN }}"
+      # Uses workflow_run (not pull_request_target, which GitHub blocks by
+      # default on public repos) and never checks out PR code. All metadata is
+      # verified via the GitHub API against Dependabot's signed commits.
+      - name: Evaluate Dependabot PR eligibility
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+
+          PR_NUMBER=$(gh api "repos/${REPO}/pulls?state=open&head=${OWNER}:${HEAD_BRANCH}" \
+            | jq -r --arg sha "$HEAD_SHA" --arg repo "$REPO" \
+              '[.[] | select(.user.login == "dependabot[bot]" and .head.sha == $sha and .head.repo.full_name == $repo)][0].number // empty')
+
+          if [ -z "$PR_NUMBER" ]; then
+            echo "No matching open Dependabot PR found for ${HEAD_BRANCH} @ ${HEAD_SHA}."
+            echo "eligible=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          COMMITS=$(gh api --paginate --slurp "repos/${REPO}/pulls/${PR_NUMBER}/commits" | jq 'add // []')
+
+          VERIFIED=$(jq -r 'length > 0 and all(.author.login == "dependabot[bot]" and .commit.verification.verified == true)' <<< "$COMMITS")
+          if [ "$VERIFIED" != "true" ]; then
+            echo "PR #${PR_NUMBER} contains unverified or non-Dependabot commits; skipping auto-merge."
+            echo "eligible=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          ELIGIBLE="false"
+          if [[ "$HEAD_BRANCH" == dependabot/github_actions/* ]]; then
+            ELIGIBLE="true"
+          else
+            TYPES=$(jq -r '.[].commit.message' <<< "$COMMITS" | sed -n 's/^  update-type: //p')
+            if [ -n "$TYPES" ]; then
+              ELIGIBLE="true"
+              while IFS= read -r update_type; do
+                case "$update_type" in
+                  version-update:semver-patch|version-update:semver-minor) ;;
+                  *)
+                    echo "PR #${PR_NUMBER} includes non-minor/patch update (${update_type}); leaving manual."
+                    ELIGIBLE="false"
+                    break
+                    ;;
+                esac
+              done <<< "$TYPES"
+            fi
+          fi
+
+          echo "pr_number=${PR_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "eligible=${ELIGIBLE}" >> "$GITHUB_OUTPUT"
 
       # Use the GitHub App token to enable auto-merge so that when the PR merges
       # onto main (after all required CI checks and review pass), downstream
       # push workflows (Release, Deploy Docs) still trigger normally.
       - name: Generate app token
-        if: >-
-          steps.metadata.outputs.package-ecosystem == 'github-actions' ||
-          steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
-          steps.metadata.outputs.update-type == 'version-update:semver-minor'
+        if: ${{ steps.check.outputs.eligible == 'true' }}
         id: app-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
@@ -41,12 +88,9 @@ jobs:
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
 
       - name: Enable auto-merge
-        if: >-
-          steps.metadata.outputs.package-ecosystem == 'github-actions' ||
-          steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
-          steps.metadata.outputs.update-type == 'version-update:semver-minor'
+        if: ${{ steps.check.outputs.eligible == 'true' }}
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ steps.check.outputs.pr_number }}
           REPO: ${{ github.repository }}
         run: gh pr merge --merge --auto "$PR_NUMBER" --repo "$REPO"
