@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.15.3 (2026-12-13)
+
+## What's Changed
+* ci: auto-merge demo gif, minor/patch deps, and updated release prs by @narehart in https://github.com/narehart/lintp/pull/170
+
+
+**Full Changelog**: https://github.com/narehart/lintp/compare/v0.15.2...v0.15.3
+
 ## 0.15.2 (2026-12-13)
 
 ## What's Changed
