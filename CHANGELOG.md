@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.15.5 (2026-12-14)
+
+## What's Changed
+* ci: bump dtolnay/rust-toolchain from df2a88e9fe4098bad09cb42c3dec7187f15861fc to d915a31d3cb64096b97269d1c7dd6373c82e7d31 by @dependabot[bot] in https://github.com/narehart/lintp/pull/176
+* chore(deps-dev): bump the npm-minor-and-patch group with 4 updates by @dependabot[bot] in https://github.com/narehart/lintp/pull/177
+
+
+**Full Changelog**: https://github.com/narehart/lintp/compare/v0.15.4...v0.15.5
+
 ## 0.15.4 (2026-12-13)
 
 ## What's Changed
