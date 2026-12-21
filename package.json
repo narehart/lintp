@@ -94,7 +94,7 @@
     "@types/node": "^26.6.6",
     "@vitest/coverage-v8": "^5.1.2",
     "@vitest/ui": "^5.1.2",
-    "commitizen": "^5.0.1",
+    "commitizen": "^6.1.0",
     "cz-conventional-changelog": "^5.0.0",
     "eslint": "^10.9.1",
     "husky": "^9.1.7",
