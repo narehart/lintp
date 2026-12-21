@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.15.6 (2026-12-21)
+
+## What's Changed
+* ci: bump taiki-e/install-action from 2.90.13 to 2.91.3 by @dependabot[bot] in https://github.com/narehart/lintp/pull/182
+* ci: bump softprops/action-gh-release from 3.0.5 to 3.0.6 by @dependabot[bot] in https://github.com/narehart/lintp/pull/181
+* chore(deps-dev): bump the npm-minor-and-patch group with 5 updates by @dependabot[bot] in https://github.com/narehart/lintp/pull/183
+
+
+**Full Changelog**: https://github.com/narehart/lintp/compare/v0.15.5...v0.15.6
+
 ## 0.15.5 (2026-12-14)
 
 ## What's Changed
